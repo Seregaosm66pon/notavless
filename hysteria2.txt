@@ -4,7 +4,12 @@
 #announce: Nota Vless - тело в дело!
 #subscription-userinfo: upload=0; download=0; total=0; expire=0
 
-#generated-at: 2026-12-10 04:48:29
-hysteria2://vpn_8347589144_51_41073278@64.188.83.71:8444?sni=cf.ymni.org&fp=firefox&alpn=h3#%5B%D0%91%D0%B0%D0%B7%D0%BE%D0%B2%D1%8B%D0%B9%5D%20%D0%93%D0%B5%D1%80%D0%BC%D0%B0%D0%BD%D0%B8%D1%8F%20%231%20NOTAVLESS
-hy2://2c11e026-9a44-47f4-9232-712c7a5288ce@179.254.186.152:8443/?insecure=1&sni=portal-702s5.tokmods.top&obfs=salamander&obfs-password=QDubtywIPbBBrO05cbzysuqjcsQf66JE#%5B%D0%91%D0%B0%D0%B7%D0%BE%D0%B2%D1%8B%D0%B9%5D%20%D0%A1%D0%A8%D0%90%20%231%20NOTAVLESS
+#generated-at: 2026-12-10 21:36:09
+hysteria2://05b39c87-63a3-43fd-aa57-f3badf86b939@189.74.114.165:54183?sni=api.nevelport.top#%5B%D0%91%D0%B0%D0%B7%D0%BE%D0%B2%D1%8B%D0%B9%5D%20%D0%91%D0%BE%D0%BB%D0%B3%D0%B0%D1%80%D0%B8%D1%8F%20%231%20NOTAVLESS
+hysteria2://7e3b4184-f063-4625-8686-9f7ff82818b5@168.113.142.28:443?sni=nl.chick-chirik.com#%5B%D0%91%D0%B0%D0%B7%D0%BE%D0%B2%D1%8B%D0%B9%5D%20%D0%AD%D1%81%D1%82%D0%BE%D0%BD%D0%B8%D1%8F%20%231%20NOTAVLESS
+hysteria2://fe46a700-2331-4940-9b05-21c9d5ae87b1@168.113.142.28:443?sni=nl.chick-chirik.com#%5B%D0%91%D0%B0%D0%B7%D0%BE%D0%B2%D1%8B%D0%B9%5D%20%D0%AD%D1%81%D1%82%D0%BE%D0%BD%D0%B8%D1%8F%20%232%20NOTAVLESS
+hysteria2://dongtaiwang.com@62.210.124.146:22000?insecure=1&sni=www.microsoft.com#%5B%D0%91%D0%B0%D0%B7%D0%BE%D0%B2%D1%8B%D0%B9%5D%20%D0%A4%D1%80%D0%B0%D0%BD%D1%86%D0%B8%D1%8F%20%231%20NOTAVLESS
+hysteria2://2c11e026-9a44-47f4-9232-712c7a5288ce@179.254.186.152:8443?insecure=0&sni=portal-702s5.tokmods.top&obfs=salamander&obfs-password=QDubtywIPbBBrO05cbzysuqjcsQf66JE#%5B%D0%91%D0%B0%D0%B7%D0%BE%D0%B2%D1%8B%D0%B9%5D%20%D0%A1%D0%A8%D0%90%20%231%20NOTAVLESS
 hysteria2://3f63c86c-ac4a-4900-85cf-4fedf93c2ca5@91.240.86.70:22443?sni=hy.quattro-tech.ru&insecure=0&allowInsecure=0#%5B%D0%91%D0%B0%D0%B7%D0%BE%D0%B2%D1%8B%D0%B9%5D%20%D0%A0%D0%BE%D1%81%D1%81%D0%B8%D1%8F%20%231%20NOTAVLESS
+hysteria2://7e3b4184-f063-4625-8686-9f7ff82818b5@ee.chick-chirik.com:443/?sni=nl.chick-chirik.com&fm=%7B%22quicParams%22%3A%7B%22debug%22%3Afalse%2C%22congestion%22%3A%22bbr%22%7D%7D#%5B%D0%91%D0%B0%D0%B7%D0%BE%D0%B2%D1%8B%D0%B9%5D%20%D0%AD%D1%81%D1%82%D0%BE%D0%BD%D0%B8%D1%8F%20%233%20NOTAVLESS
+hysteria2://0456b119-77f5-4262-9220-a4ce928de66a@pl3.nihaoschool.space:443?alpn=h3&fp=chrome&sni=pl3.nihaoschool.space#%5B%D0%91%D0%B0%D0%B7%D0%BE%D0%B2%D1%8B%D0%B9%5D%20%D0%A1%D0%A8%D0%90%20%232%20NOTAVLESS
