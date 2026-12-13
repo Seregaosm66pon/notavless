@@ -60,7 +60,6 @@ from checker import (
     NodeCheckResult,
     build_tls_client_hello,
     classify_russian_tier,
-    classify_tier,
     detect_country_info,
     enrich_country_geoip_batch,
     find_sing_box_executable,
@@ -140,6 +139,9 @@ logger = logging.getLogger(__name__)
 
 def _sanitize_error(message: str) -> str:
     text = (message or "").strip()
+    if TG_NOTIFY_TOKEN:
+        text = text.replace(TG_NOTIFY_TOKEN, "[REDACTED]")
+        text = text.replace(urllib.parse.quote(TG_NOTIFY_TOKEN, safe=""), "[REDACTED]")
     return text or "Network error."
 
 
@@ -383,7 +385,7 @@ def _send_notification_sync(message_text: str) -> tuple[bool, str]:
                     return True, "Success"
             except urllib.error.HTTPError as http_err:
                 body = http_err.read().decode("utf-8", errors="ignore")
-                last_error = f"HTTP {http_err.code}: {body}"
+                last_error = _sanitize_error(f"HTTP {http_err.code}: {body}")
                 if parse_mode:
                     continue
                 logger.warning("Telegram notification failed (%s)", last_error)
@@ -542,7 +544,7 @@ async def load_source_result(max_bulk_per_run: int | None = None) -> tuple[str, 
         if exc is not None:
             failed_sources += 1
             if is_prio:
-                logger.warning("Failed to fetch %s: %s", url, _sanitize_error(str(exc)))
+                logger.warning("Failed to fetch source from %s (%s)", urlparse(url).hostname, type(exc).__name__)
             else:
                 bulk_dead.append(url)
             continue
@@ -554,7 +556,7 @@ async def load_source_result(max_bulk_per_run: int | None = None) -> tuple[str, 
         valid_cfgs = parsed["valid_configs"][: (450 if is_prio else 120)]
         all_configs.extend(valid_cfgs)
         if is_prio:
-            logger.info("Fetched %s: valid=%d candidates=%d", url, parsed["valid_count"], parsed["total_candidates"])
+            logger.info("Fetched from %s: valid=%d candidates=%d", urlparse(url).hostname, parsed["valid_count"], parsed["total_candidates"])
         elif valid_cfgs:
             bulk_good.append(url)
 
@@ -837,6 +839,8 @@ def select_diverse_fastest(
 
 
 async def run_update_pipeline() -> dict:
+    if not (find_sing_box_executable() or find_xray_executable()):
+        raise RuntimeError("HTTPS verification requires Xray or sing-box. Subscriptions unchanged.")
     source_name, result = await load_source_result()
     deduped = dedupe_configs(result["valid_configs"])
 
@@ -857,10 +861,28 @@ async def run_update_pipeline() -> dict:
     if not url_test_ok:
         logger.warning("URL test target is not reachable: %s", URL_TEST_TARGET)
 
-    has_core = bool(find_sing_box_executable() or find_xray_executable())
-    reachable, connect_failed, latencies_map, latencies = await filter_reachable_configs(
-        deduped, allow_reality_tcp=has_core
+    reachable, _, _, _ = await filter_reachable_configs(deduped, allow_reality_tcp=True)
+
+    # A transport check is only a prefilter. Never share a verdict between credentials
+    # or publish a config outside the set actually verified by its proxy core.
+    probe_items = [
+        NodeCheckResult(
+            config=c, alive=True, latency_ms=0.0, tls_ok=False,
+            country_code="", country_flag="", country_name="", quality_tier="",
+        )
+        for c in reachable
+    ]
+    probed = await probe_nodes_http_batch(
+        probe_items, top_n=len(probe_items), concurrency=28, timeout=4.5, smart_select=False
     )
+    verified = [r for r in probed if r.verified]
+    logger.info("HTTPS 204 audit: candidates=%d verified=%d", len(probe_items), len(verified))
+    if not verified:
+        raise RuntimeError("No verified HTTPS 204 tunnels. Subscriptions unchanged.")
+
+    reachable = [r.config for r in verified]
+    latencies = [r.http_delay_ms for r in verified]
+    latencies_map = {(r.config.protocol, r.config.host, r.config.port): r.http_delay_ms for r in verified}
 
     # Enrich unknown IP countries via fast batch GeoIP so nodes get accurate flags instead of "Сервер"
     unknown_hosts = [
@@ -870,69 +892,8 @@ async def run_update_pipeline() -> dict:
     if unknown_hosts:
         await asyncio.to_thread(enrich_country_geoip_batch, unknown_hosts, 2.5)
 
-    # Real Dual-Core HTTP 204 proxy verification when sing-box/Xray is installed (CI or local)
-    http_verified_keys: set[tuple] = set()
-    http_failed_keys: set[tuple] = set()
-    if has_core and reachable:
-        probe_candidates = [c for c in reachable if c.protocol in ("vless", "trojan")]
-        # Probe Reality candidates and fastest TLS nodes first (up to 240 nodes cleanly in ~8s)
-        probe_candidates.sort(key=lambda c: (0 if c.security == "reality" else 1, latencies_map.get((c.protocol, c.host, c.port), 999.0)))
-        probe_subset = probe_candidates[:240]
-        probe_items: list[NodeCheckResult] = []
-        for c in probe_subset:
-            code, flag, ru_name = detect_country_info(c.remark, c.host, c.sni)
-            lat = latencies_map.get((c.protocol, c.host, c.port), 999.0)
-            probe_items.append(
-                NodeCheckResult(
-                    config=c,
-                    alive=True,
-                    latency_ms=lat,
-                    tls_ok=True,
-                    country_code=code,
-                    country_flag=flag,
-                    country_name=ru_name,
-                    quality_tier=classify_tier(lat, True),
-                )
-            )
-        probed = await probe_nodes_http_batch(
-            probe_items,
-            top_n=len(probe_items),
-            concurrency=28,
-            timeout=4.5,
-            smart_select=False,
-        )
-        probed_keys = {_build_config_key(c) for c in probe_subset}
-        for r in probed:
-            k = _build_config_key(r.config)
-            if r.http_ok:
-                http_verified_keys.add(k)
-                latencies_map[(r.config.protocol, r.config.host, r.config.port)] = r.http_delay_ms
-            else:
-                http_failed_keys.add(k)
-        logger.info(
-            "Dual-Core HTTP 204 audit: probed=%d passed=%d failed=%d",
-            len(probe_items),
-            len(http_verified_keys),
-            len(http_failed_keys),
-        )
-        if len(http_verified_keys) >= 10:
-            # Drop every node that was tested via core and failed HTTP 204 transit
-            reachable = [
-                c for c in reachable
-                if _build_config_key(c) in http_verified_keys
-                or c.protocol == "hysteria2"
-                or _build_config_key(c) not in probed_keys
-            ]
-            latencies = [
-                latencies_map[(c.protocol, c.host, c.port)]
-                for c in reachable
-                if c.protocol != "hysteria2" and (c.protocol, c.host, c.port) in latencies_map
-            ]
-
-    # Segregate by protocol and sort by HTTP verification + lowest latency + Reality:443 preference
-    def vless_pref(c: ParsedConfig) -> tuple[int, int, int, float]:
-        k = _build_config_key(c)
-        http_tier = 0 if k in http_verified_keys else (2 if k in http_failed_keys else 1)
+    # All remaining configs have passed the same tunnel check.
+    def vless_pref(c: ParsedConfig) -> tuple[int, int, float]:
         lat = latencies_map.get((c.protocol, c.host, c.port), 9999.0)
         _, _, country_name = detect_country_info(c.remark, c.host, c.sni)
         # Known country preferred over generic "Сервер"
@@ -949,12 +910,12 @@ async def run_update_pipeline() -> dict:
             sec_tier = 2
         else:
             sec_tier = 3
-        return (http_tier, country_tier, sec_tier, lat)
+        return (country_tier, sec_tier, lat)
 
     vless_configs = sorted([c for c in reachable if c.protocol == "vless"], key=vless_pref)
     trojan_configs = sorted(
         [c for c in reachable if c.protocol == "trojan"],
-        key=lambda c: (0 if _build_config_key(c) in http_verified_keys else 1, latencies_map.get((c.protocol, c.host, c.port), 9999.0)),
+        key=lambda c: latencies_map.get((c.protocol, c.host, c.port), 9999.0),
     )
     hy2_configs = sorted(
         [c for c in reachable if c.protocol == "hysteria2"],
@@ -965,12 +926,7 @@ async def run_update_pipeline() -> dict:
     mega_ordered = vless_configs + trojan_configs + hy2_configs
     mega_urls = normalize_urls(mega_ordered, latencies_map)
 
-    # Fastest Top 100: prioritize strictly HTTP-204-verified nodes when available!
-    fastest_candidates = (
-        [c for c in (vless_configs + trojan_configs) if _build_config_key(c) in http_verified_keys]
-        if len(http_verified_keys) >= 5
-        else (vless_configs + trojan_configs)
-    )
+    fastest_candidates = vless_configs + trojan_configs
     fastest_configs = select_diverse_fastest(fastest_candidates, latencies_map, limit=100)
     fastest_urls = normalize_urls(fastest_configs, latencies_map)
 

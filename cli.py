@@ -7,7 +7,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import getpass
+import json
 import os
+import subprocess
 import sys
 import time
 from datetime import datetime, timedelta
@@ -25,6 +28,7 @@ from config import (
     VPN_SUBSCRIPTION_OUTPUT_WIFI,
 )
 from contributors import (
+    contains_source_credentials,
     get_contributor_stats,
     get_custom_nodes,
     load_contributions,
@@ -38,6 +42,7 @@ from refresh_vless_repo import check_node, check_tcp_port, run_update_pipeline
 from tester import (
     execute_benchmark_interactive,
     execute_encrypted_sub_test,
+    execute_hunter_mode,
     main_interactive_menu,
     run_single_node_diagnostic,
 )
@@ -162,6 +167,9 @@ def cmd_add(args: argparse.Namespace) -> None:
 
     lower = target.lower()
     if lower.startswith("http://") or lower.startswith("https://"):
+        if contains_source_credentials(target):
+            print("[-] В ссылке возможен ключ доступа. Она не добавлена в публичный список.")
+            return
         sources_path = Path(SOURCES_FILE)
         current_lines = sources_path.read_text(encoding="utf-8").splitlines() if sources_path.exists() else []
 
@@ -301,10 +309,33 @@ def cmd_test(args: argparse.Namespace) -> None:
         print("[-] Цель не указана.")
         return
 
+    non_interactive = getattr(args, "non_interactive", False)
+    is_inter = not non_interactive and sys.stdin.isatty()
+    html_out = getattr(args, "html", "")
+    json_out = getattr(args, "json", "")
+    auto_copy = getattr(args, "copy", False)
+
     if is_encrypted_sub_or_wrapper(target):
-        asyncio.run(execute_encrypted_sub_test(target, hardcore=True, interactive=sys.stdin.isatty()))
+        asyncio.run(
+            execute_encrypted_sub_test(
+                target,
+                hardcore=True,
+                interactive=is_inter,
+                html_out=html_out,
+                json_out=json_out,
+                auto_copy=auto_copy,
+            )
+        )
     else:
-        asyncio.run(run_single_node_diagnostic(target))
+        asyncio.run(
+            run_single_node_diagnostic(
+                target,
+                interactive=is_inter,
+                html_out=html_out,
+                json_out=json_out,
+                auto_copy=auto_copy,
+            )
+        )
 
 
 def cmd_benchmark(args: argparse.Namespace) -> None:
@@ -313,30 +344,69 @@ def cmd_benchmark(args: argparse.Namespace) -> None:
     deep_flag = getattr(args, "deep", False)
     hardcore_flag = getattr(args, "hardcore", False)
     speedtest_flag = getattr(args, "speedtest", False)
+    hunt_flag = getattr(args, "hunt", False)
     non_interactive = getattr(args, "non_interactive", False)
+    source = getattr(args, "source", "mega")
+    country = getattr(args, "country", "")
+    proto = getattr(args, "proto", "")
+    deep_limit = getattr(args, "deep_limit", None)
+    html_out = getattr(args, "html", "")
+    json_out = getattr(args, "json", "")
+    auto_copy = getattr(args, "copy", False)
     is_inter = not non_interactive and sys.stdin.isatty()
-    if all_flag:
+
+    if hunt_flag:
         asyncio.run(
-            execute_benchmark_interactive(
-                limit=0,
-                deep_http=deep_flag or hardcore_flag,
+            execute_hunter_mode(
+                target_hits=max(1, getattr(args, "target_hits", 10)),
+                pool_limit=limit or (0 if all_flag else 360),
+                source="auto" if source == "mega" else source,
+                country=country,
+                proto=proto,
                 interactive=is_inter,
-                speedtest=speedtest_flag,
-                hardcore=hardcore_flag,
+                html_out=html_out,
+                json_out=json_out,
+                auto_copy=auto_copy,
             )
         )
-    elif limit > 0 or deep_flag or hardcore_flag or speedtest_flag:
+    elif all_flag or limit > 0 or deep_flag or deep_limit is not None or hardcore_flag or speedtest_flag or country or proto or source != "mega" or html_out or json_out:
         asyncio.run(
             execute_benchmark_interactive(
-                limit=limit or 80,
-                deep_http=deep_flag or hardcore_flag,
+                limit=0 if all_flag else (limit or 80),
+                deep_http=True,
                 interactive=is_inter,
+                source=source,
+                country=country,
+                proto=proto,
+                deep_limit=sys.maxsize if deep_limit is None else deep_limit,
                 speedtest=speedtest_flag,
                 hardcore=hardcore_flag,
+                html_out=html_out,
+                json_out=json_out,
+                auto_copy=auto_copy,
             )
         )
     else:
         main_interactive_menu()
+
+
+def cmd_hunt(args: argparse.Namespace) -> None:
+    non_interactive = getattr(args, "non_interactive", False)
+    is_inter = not non_interactive and sys.stdin.isatty()
+    source = getattr(args, "source", "auto")
+    asyncio.run(
+        execute_hunter_mode(
+            target_hits=max(1, getattr(args, "target_hits", 10)),
+            pool_limit=getattr(args, "limit", 0) or 360,
+            source=source,
+            country=getattr(args, "country", ""),
+            proto=getattr(args, "proto", ""),
+            interactive=is_inter,
+            html_out=getattr(args, "html", ""),
+            json_out=getattr(args, "json", ""),
+            auto_copy=getattr(args, "copy", False),
+        )
+    )
 
 
 def save_env_var(key: str, value: str) -> None:
@@ -360,12 +430,7 @@ def cmd_config(args: argparse.Namespace | None = None) -> None:
     from config import TG_API_ENDPOINT, TG_NOTIFY_CHANNEL, TG_NOTIFY_TOKEN, TG_PROXY_URL
 
     print("\n--- [Настройки Telegram & Прокси] ---")
-    masked_token = (
-        (TG_NOTIFY_TOKEN[:10] + "..." + TG_NOTIFY_TOKEN[-6:])
-        if len(TG_NOTIFY_TOKEN) > 16
-        else TG_NOTIFY_TOKEN
-    )
-    print(f"1. Токен бота:        {masked_token}")
+    print("1. Токен бота:       ", "задан" if TG_NOTIFY_TOKEN else "не задан")
     print(f"2. Канал (username):  {TG_NOTIFY_CHANNEL}")
     print(f"3. Прокси (HTTP/S):   {TG_PROXY_URL or '(автопоиск: 7890, 10809, 10808, 2334)'}")
     print(f"4. API Endpoint:      {TG_API_ENDPOINT or 'https://api.telegram.org'}")
@@ -391,10 +456,17 @@ def cmd_config(args: argparse.Namespace | None = None) -> None:
         save_env_var("TG_PROXY_URL", new_pr)
         print(f"[+] Сохранено: TG_PROXY_URL={new_pr}")
     elif sub == "3":
-        new_tok = input("Введите токен бота: ").strip()
+        try:
+            new_tok = getpass.getpass("Введите токен бота (ввод скрыт): ").strip()
+        except (KeyboardInterrupt, EOFError):
+            return
         if new_tok:
+            import config
+            import refresh_vless_repo
+
             save_env_var("TG_NOTIFY_TOKEN", new_tok)
-            save_env_var("TG_BOT_TOKEN", new_tok)
+            config.TG_NOTIFY_TOKEN = new_tok
+            refresh_vless_repo.TG_NOTIFY_TOKEN = new_tok
             print("[+] Сохранено: новый токен бота")
     elif sub == "4":
         new_ep = input("Введите endpoint (например, https://my-worker.workers.dev): ").strip()
@@ -455,7 +527,7 @@ def cmd_post(args: argparse.Namespace) -> None:
             if "timed out" in detail.lower():
                 print("[!] Подсказка: В РФ api.telegram.org блокируется провайдерами.")
                 print("    - Если у вас запущен VPN (Amnezia, Koala Clash, Hiddify) - скрипт автоматически использует их локальный порт.")
-                print("    - Либо в пункте 10 меню настройте прокси или Cloudflare Worker endpoint.")
+                print("    - Либо в пункте 11 меню настройте прокси или Cloudflare Worker endpoint.")
                 print("    - В GitHub Actions (облачный запуск): Telegram не блокируется и постит автоматически!")
             elif "chat not found" in detail.lower():
                 print(f"[!] Подсказка: Канал '{channel}' не найден. Проверьте правильность @юзернейма или -100... ID.")
@@ -610,28 +682,42 @@ def main() -> None:
     # test / decrypt
     test_parser = subparsers.add_parser("test", help="Deep DPI & latency diagnostics of a node, host:port or encrypted sub")
     test_parser.add_argument("target", nargs="?", default="", help="Proxy URL, host:port, or happ://crypt*/URL")
+    test_parser.add_argument("--html", nargs="?", const="audit_report.html", default="", help="Export cyberpunk HTML report")
+    test_parser.add_argument("--json", nargs="?", const="audit_report.json", default="", help="Export JSON audit report")
+    test_parser.add_argument("--copy", action="store_true", help="Copy verified working node URL to clipboard")
+    test_parser.add_argument("--non-interactive", "-y", action="store_true", help="Run non-interactively without menu prompts")
 
     decrypt_parser = subparsers.add_parser("decrypt", help="Decrypt happ://crypt*, incy://, v2raytun:// or sub URL (Sub-Decrypter)")
     decrypt_parser.add_argument("target", nargs="?", default="", help="Encrypted subscription link or HTTP URL")
     decrypt_parser.add_argument("--test", action="store_true", help="Benchmark decrypted configs after extraction")
     decrypt_parser.add_argument("--hardcore", "--stress", action="store_true", help="Run hardcore stress test on decrypted configs")
 
-    # benchmark / audit
+    # benchmark / audit / hunt
+    def _add_bench_flags(p: argparse.ArgumentParser, default_source: str = "mega") -> None:
+        p.add_argument("--limit", type=int, default=0, help="Max nodes to test")
+        p.add_argument("--all", action="store_true", help="Test all nodes from selected subscription")
+        p.add_argument("--deep", "--http-probe", action="store_true", help="Run HTTPS 204 verification (enabled by default)")
+        p.add_argument("--deep-limit", type=int, help="Limit tunnel checks (default: all benchmark candidates)")
+        p.add_argument("--hardcore", "--stress", action="store_true", help="Run hardcore torture test (5x Unblock + Loss + Mbps + Exit IP + S+)")
+        p.add_argument("--speedtest", action="store_true", help="Also run Mbps speedtest on top verified nodes")
+        p.add_argument("--hunt", action="store_true", help="Auto-hunt live working nodes for your ISP")
+        p.add_argument("--target-hits", type=int, default=10, help="Target live hits for --hunt mode")
+        p.add_argument("--source", default=default_source, help="Subscription source (mega/fastest/lte/wifi/trojan/hy2/local/auto)")
+        p.add_argument("--country", default="", help="Filter by country code/name (e.g. de, nl, fi)")
+        p.add_argument("--proto", default="", help="Filter by protocol/transport (e.g. reality, vless, trojan, hy2, ws, xhttp)")
+        p.add_argument("--html", nargs="?", const="audit_report.html", default="", help="Export cyberpunk HTML report")
+        p.add_argument("--json", nargs="?", const="audit_report.json", default="", help="Export JSON audit report")
+        p.add_argument("--copy", action="store_true", help="Copy #1 fastest working node URL to clipboard")
+        p.add_argument("--non-interactive", "-y", action="store_true", help="Run non-interactively without menu prompts")
+
     bench_parser = subparsers.add_parser("bench", help="Run interactive latency & DPI benchmark across nodes")
-    bench_parser.add_argument("--limit", type=int, default=0, help="Max nodes to test in benchmark")
-    bench_parser.add_argument("--all", action="store_true", help="Test all nodes from mega_sub.txt")
-    bench_parser.add_argument("--deep", "--http-probe", action="store_true", help="Run Deep HTTP delay probe on top nodes")
-    bench_parser.add_argument("--hardcore", "--stress", action="store_true", help="Run hardcore torture test (3x Burst + Mbps + Exit IP + S+ Grade)")
-    bench_parser.add_argument("--speedtest", action="store_true", help="Also run Mbps speedtest on top verified nodes")
-    bench_parser.add_argument("--non-interactive", "-y", action="store_true", help="Run non-interactively without menu prompts")
+    _add_bench_flags(bench_parser)
 
     audit_parser = subparsers.add_parser("audit", help="Run interactive latency & DPI benchmark across nodes")
-    audit_parser.add_argument("--limit", type=int, default=0, help="Max nodes to test in benchmark")
-    audit_parser.add_argument("--all", action="store_true", help="Test all nodes from mega_sub.txt")
-    audit_parser.add_argument("--deep", "--http-probe", action="store_true", help="Run Deep HTTP delay probe on top nodes")
-    audit_parser.add_argument("--hardcore", "--stress", action="store_true", help="Run hardcore torture test (3x Burst + Mbps + Exit IP + S+ Grade)")
-    audit_parser.add_argument("--speedtest", action="store_true", help="Also run Mbps speedtest on top verified nodes")
-    audit_parser.add_argument("--non-interactive", "-y", action="store_true", help="Run non-interactively without menu prompts")
+    _add_bench_flags(audit_parser)
+
+    hunt_parser = subparsers.add_parser("hunt", help="Auto-hunt live working nodes on your ISP + S+ stress audit")
+    _add_bench_flags(hunt_parser, default_source="auto")
 
     # config
     subparsers.add_parser("config", help="Configure Telegram token, channel, proxy and API endpoint")
@@ -646,6 +732,8 @@ def main() -> None:
         cmd_daemon(args)
     elif args.command in ("bench", "audit"):
         cmd_benchmark(args)
+    elif args.command == "hunt":
+        cmd_hunt(args)
     elif args.command == "decrypt":
         cmd_decrypt(args)
     elif args.command == "post":

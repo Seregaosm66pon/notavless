@@ -11,6 +11,7 @@ import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from config import REPO_ROOT
 
@@ -18,6 +19,22 @@ CONTRIBUTIONS_FILE = REPO_ROOT / "contributions.json"
 logger = logging.getLogger(__name__)
 
 ADDED_BY_RE = re.compile(r"#\s*(?:added_by|by|author)?\s*:?\s*(@?[a-zA-Z0-9_\-]+)", re.IGNORECASE)
+
+
+def contains_source_credentials(url: str) -> bool:
+    """Keep obvious access credentials out of the public source registry."""
+    decoded = unquote(unquote(url))
+    if re.search(
+        r"https?://[^/\s]+@|[?&](?:access[_-]?(?:token|key)|token|key|api[_-]?key|"
+        r"auth|password|signature|secret|uuid|payload|hash|login)=[^&#\s]+|"
+        r"AIza[\w-]{35}|\d{7,13}:[\w-]{30,}",
+        decoded, re.IGNORECASE,
+    ):
+        return True
+    # Public repository paths often contain directories named "sub".
+    if re.match(r"https?://(?:raw\.githubusercontent\.com|github\.com)/", decoded, re.I):
+        return False
+    return bool(re.search(r"/(?:sub|subscribe|subscription|link|s)/[a-z0-9_-]{10,}", decoded, re.I))
 
 
 def get_default_contributions() -> dict[str, Any]:
@@ -168,7 +185,7 @@ def read_sources_with_contributors(file_path: Path) -> list[tuple[str, str]]:
                 added_by = _normalize_username(match.group(1))
             cleaned = url_part
 
-        if not cleaned:
+        if not cleaned or contains_source_credentials(cleaned):
             continue
 
         results.append((cleaned, added_by))
@@ -189,9 +206,11 @@ def read_sources_with_contributors(file_path: Path) -> list[tuple[str, str]]:
                 existing_urls[cleaned]["added_by"] = added_by
                 contrib_changed = True
 
-    if bulk_mode and "@RKP_channel" not in contribs:
-        contribs["@RKP_channel"] = sum(1 for _, a in results if a == "@RKP_channel") or len(results)
-        contrib_changed = True
+    if bulk_mode:
+        rkp_count = sum(1 for _, a in results if a == "@RKP_channel") or len(results)
+        if contribs.get("@RKP_channel") != rkp_count:
+            contribs["@RKP_channel"] = rkp_count
+            contrib_changed = True
 
     if contrib_changed:
         save_contributions(data)
@@ -208,6 +227,13 @@ def get_contributor_stats() -> dict[str, int]:
     for node in data.get("custom_nodes", []):
         author = node.get("added_by", "@community")
         stats[author] = stats.get(author, 0) + 1
+    for author, count in (data.get("contributors") or {}).items():
+        try:
+            val = int(count)
+        except (TypeError, ValueError):
+            continue
+        if val > stats.get(author, 0):
+            stats[author] = val
     return stats
 
 

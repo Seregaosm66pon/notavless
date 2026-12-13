@@ -72,7 +72,7 @@ python cli.py test "1.1.1.1:443"
 
 ## 🤖 Telegram Бот и Формат Уведомлений
 
-1. **Токен бота:** `8740400260:AAGeOM6eO27VfziUjmYGYeXgCVmQAF6eN-Y`
+1. Для локальных уведомлений запустите `run.bat` → 11 → 3 или задайте `TG_NOTIFY_TOKEN` в локальном файле `.env`. Без токена отправка отключена.
 2. **Канал для уведомлений:** задается в `.env` переменной `TG_NOTIFY_CHANNEL=@ваш_канал`.
 3. Каждые 2 часа бот отправляет точное сообщение с реальными числами и цитатой мега-конфига:
 
@@ -89,7 +89,7 @@ New update:3
 ### Настройка в GitHub Actions:
 Workflow `.github/workflows/update.yml` настроен на запуск по cron каждые 2 часа (`0 */2 * * *`). Добавьте в GitHub Secrets:
 * `TG_NOTIFY_CHANNEL` — ваш канал (например `@notavless`)
-* `TG_BOT_TOKEN` — токен бота (уже предустановлен дефолтом)
+* `TG_NOTIFY_TOKEN` — токен бота для уведомлений. Добавьте его в Settings → Secrets and variables → Actions. Если этот секрет пуст, используется `TG_BOT_TOKEN`.
 
 ---
 

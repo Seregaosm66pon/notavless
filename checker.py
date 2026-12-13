@@ -8,8 +8,9 @@ validity, anti-censorship (TSPU / DPI) liveness, GeoIP country flags, dual-core
 from __future__ import annotations
 
 import asyncio
+import base64
 import concurrent.futures
-import hashlib
+import http.client
 import ipaddress
 import json
 import os
@@ -21,12 +22,13 @@ import struct
 import subprocess
 import tempfile
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Sequence
+from uuid import UUID
 
 from config import REPO_ROOT
 from protocols import ParsedConfig
@@ -228,7 +230,7 @@ def make_sparkline(values: Sequence[float]) -> str:
 @dataclass(slots=True)
 class NodeCheckResult:
     config: ParsedConfig
-    alive: bool
+    alive: bool  # Passed the transport precheck, not proof of tunnel access.
     latency_ms: float
     tls_ok: bool
     country_code: str
@@ -255,14 +257,45 @@ class NodeCheckResult:
     grade: str = ""
     multi_ok: int = 0
     multi_total: int = 0
+    http_loss_pct: float = 0.0
+    http_jitter_ms: float = 0.0
+    unblock_map: dict[str, bool] = field(default_factory=dict)
+    bypass_verdict: str = ""
+    core_used: str = ""
+
+    @property
+    def verified(self) -> bool:
+        return self.alive and self.http_ok
+
+    @property
+    def status(self) -> str:
+        if self.verified:
+            return "verified"
+        if self.alive and self.http_probe_msg in ("No core", "No probe engine"):
+            return "untested"
+        if not self.alive or self.http_probe_msg:
+            return "failed"
+        return "untested"
+
+    def update_grade(self) -> None:
+        if self.verified and self.config.protocol == "hysteria2":
+            # UDP connect() has no round trip. Use the actual tunnel measurement.
+            self.latency_ms = self.avg_latency_ms = self.http_delay_ms
+            self.jitter_ms = self.http_jitter_ms
+            self.quality_tier = classify_tier(self.http_delay_ms, True)
+            self.tls_ok = True
+            self.tls_detail = "QUIC tunnel verified"
+        self.grade = compute_node_grade(self)
 
     @property
     def display_tag(self) -> str:
         flag = self.country_flag or "🌐"
-        if self.alive:
+        if self.verified:
             http_tag = " [HTTP ✔]" if self.http_ok else ""
             grade_tag = f" [{self.grade}]" if self.grade else ""
             return f"{flag} {self.latency_ms:.0f}ms [{self.quality_tier}]{http_tag}{grade_tag}"
+        if self.alive:
+            return f"{flag} {self.http_probe_msg or 'Unverified'}"
         return f"{flag} DEAD ({self.error_msg or 'timeout'})"
 
 
@@ -518,9 +551,15 @@ def enrich_results_geoip(results: Sequence[NodeCheckResult], timeout: float = 2.
             updated += 1
         meta = meta_map.get(cip)
         if meta:
-            r.asn, r.isp, r.wl_asn = meta
-            if not r.wl_asn and r.isp:
-                r.wl_asn, _ = is_whitelist_asn(r.isp)
+            entry_asn, entry_isp, entry_wl = meta
+            if not r.exit_ip:
+                if not r.asn:
+                    r.asn = entry_asn
+                if not r.isp:
+                    r.isp = entry_isp
+            r.wl_asn = r.wl_asn or entry_wl
+            if not r.wl_asn and entry_isp:
+                r.wl_asn, _ = is_whitelist_asn(entry_isp)
     return updated
 
 
@@ -664,8 +703,73 @@ def build_tls_client_hello(sni: str = "") -> bytes:
 
 
 _VALID_SB_NETS = {"", "tcp", "raw", "ws", "grpc", "httpupgrade", "h2", "http", "udp"}
-_VALID_XRAY_NETS = {"", "tcp", "raw", "ws", "grpc", "xhttp", "splithttp", "httpupgrade", "h2", "http"}
+_VALID_XRAY_NETS = {"", "tcp", "raw", "ws", "grpc", "xhttp", "splithttp", "httpupgrade"}
+_VALID_XRAY_REALITY_NETS = {"tcp", "xhttp", "grpc"}
+_VALID_XHTTP_MODES = {"auto", "packet-up", "stream-up", "stream-one"}
 _LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+def _coerce_int_floats(obj):
+    if isinstance(obj, float) and obj.is_integer():
+        return int(obj)
+    if isinstance(obj, dict):
+        return {k: _coerce_int_floats(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_coerce_int_floats(v) for v in obj]
+    return obj
+
+
+def _sanitize_hex_pin(val: str) -> str:
+    cleaned = re.sub(r"[\s:]+", "", (val or "").strip()).lower()
+    if not cleaned or len(cleaned) < 32 or len(cleaned) % 2 != 0:
+        return ""
+    if not all(ch in "0123456789abcdef" for ch in cleaned):
+        return ""
+    return cleaned
+
+
+def _is_valid_uuid(val: str) -> bool:
+    if not val:
+        return False
+    try:
+        UUID(val.strip())
+        return True
+    except (ValueError, TypeError):
+        return False
+
+
+def _is_valid_reality_pbk(val: str) -> bool:
+    cleaned = (val or "").strip()
+    if not cleaned:
+        return False
+    padded = cleaned + "=" * (-len(cleaned) % 4)
+    for fn in (base64.urlsafe_b64decode, base64.b64decode):
+        try:
+            raw = fn(padded.encode("ascii"))
+            if len(raw) == 32:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _sanitize_short_id(val: str) -> str | None:
+    cleaned = (val or "").strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) > 16 or len(cleaned) % 2 != 0:
+        return None
+    if not all(ch in "0123456789abcdefABCDEF" for ch in cleaned):
+        return None
+    return cleaned.lower()
+
+
+def _parse_alpn_list(alpn: str) -> list[str]:
+    return [a.strip() for a in (alpn or "").split(",") if a.strip()]
 
 
 def build_sing_box_outbound(cfg: ParsedConfig, tag: str = "proxy") -> dict | None:
@@ -676,8 +780,15 @@ def build_sing_box_outbound(cfg: ParsedConfig, tag: str = "proxy") -> dict | Non
 
     if net not in _VALID_SB_NETS or net in ("xhttp", "splithttp"):
         return None
-    if proto == "vless" and sec == "reality" and not cfg.public_key:
+    if proto == "vless" and not _is_valid_uuid(cfg.uuid):
         return None
+    sid: str | None = ""
+    if sec == "reality":
+        if not _is_valid_reality_pbk(cfg.public_key):
+            return None
+        sid = _sanitize_short_id(cfg.short_id)
+        if sid is None:
+            return None
 
     outbound: dict = {
         "type": proto,
@@ -687,79 +798,88 @@ def build_sing_box_outbound(cfg: ParsedConfig, tag: str = "proxy") -> dict | Non
     }
     sni = cfg.sni or cfg.host
     fp = _normalize_fingerprint(cfg.fingerprint)
+    host_hdr = cfg.host_header if (cfg.host_header and not cfg.host_header.startswith("/")) else sni
 
-    if proto == "vless":
-        outbound["uuid"] = cfg.uuid
-        if net in ("", "tcp", "raw"):
-            flow_l = (cfg.flow or "").lower()
-            if flow_l.startswith("xtls-rprx-vision"):
-                outbound["flow"] = "xtls-rprx-vision"
-        elif net == "ws":
-            host_hdr = cfg.host_header if (cfg.host_header and not cfg.host_header.startswith("/")) else sni
-            outbound["transport"] = {
+    def _apply_transport(ob: dict) -> None:
+        if net == "ws":
+            ob["transport"] = {
                 "type": "ws",
                 "path": cfg.path or "/",
                 "headers": {"Host": host_hdr},
             }
         elif net == "grpc":
-            outbound["transport"] = {
+            ob["transport"] = {
                 "type": "grpc",
                 "service_name": cfg.service_name or cfg.path or "grpc",
             }
         elif net == "httpupgrade":
-            host_hdr = cfg.host_header if (cfg.host_header and not cfg.host_header.startswith("/")) else sni
-            outbound["transport"] = {
+            ob["transport"] = {
                 "type": "httpupgrade",
                 "path": cfg.path or "/",
                 "host": host_hdr,
             }
+        elif net in ("h2", "http"):
+            ob["transport"] = {
+                "type": "http",
+                "path": cfg.path or "/",
+                "host": [host_hdr],
+            }
 
-        tls_dict: dict = {
+    if proto == "vless":
+        outbound["uuid"] = cfg.uuid.strip()
+        if net in ("", "tcp", "raw"):
+            flow_l = (cfg.flow or "").lower()
+            if flow_l.startswith("xtls-rprx-vision") and sec in ("tls", "reality"):
+                outbound["flow"] = "xtls-rprx-vision"
+        else:
+            _apply_transport(outbound)
+
+        if sec in ("tls", "reality"):
+            tls_dict: dict = {
+                "enabled": True,
+                "server_name": sni,
+                "utls": {"enabled": True, "fingerprint": fp},
+            }
+            if sec == "reality":
+                tls_dict["reality"] = {
+                    "enabled": True,
+                    "public_key": cfg.public_key.strip(),
+                    "short_id": sid or "",
+                }
+            else:
+                tls_dict["insecure"] = cfg.allow_insecure
+            alpn_list = _parse_alpn_list(cfg.alpn)
+            if net in ("ws", "httpupgrade"):
+                tls_dict["alpn"] = ["http/1.1"] if not alpn_list else alpn_list
+            elif alpn_list:
+                tls_dict["alpn"] = alpn_list
+            outbound["tls"] = tls_dict
+        return outbound
+
+    if proto == "trojan":
+        if not (cfg.uuid or "").strip():
+            return None
+        outbound["password"] = cfg.uuid
+        _apply_transport(outbound)
+        tls_dict = {
             "enabled": True,
             "server_name": sni,
+            "insecure": cfg.allow_insecure,
             "utls": {"enabled": True, "fingerprint": fp},
         }
         if sec == "reality":
             tls_dict["reality"] = {
                 "enabled": True,
-                "public_key": cfg.public_key,
-                "short_id": cfg.short_id or "",
+                "public_key": cfg.public_key.strip(),
+                "short_id": sid or "",
             }
-        else:
-            tls_dict["insecure"] = True
-        if cfg.alpn and net not in ("ws", "httpupgrade"):
-            alpn_list = [a.strip() for a in cfg.alpn.split(",") if a.strip()]
-            if alpn_list:
-                tls_dict["alpn"] = alpn_list
+            tls_dict.pop("insecure", None)
+        alpn_list = _parse_alpn_list(cfg.alpn)
+        if net in ("ws", "httpupgrade"):
+            tls_dict["alpn"] = ["http/1.1"] if not alpn_list else alpn_list
+        elif alpn_list:
+            tls_dict["alpn"] = alpn_list
         outbound["tls"] = tls_dict
-        return outbound
-
-    if proto == "trojan":
-        outbound["password"] = cfg.uuid
-        outbound["tls"] = {
-            "enabled": True,
-            "server_name": sni,
-            "insecure": True,
-        }
-        if net == "ws":
-            host_hdr = cfg.host_header if (cfg.host_header and not cfg.host_header.startswith("/")) else sni
-            outbound["transport"] = {
-                "type": "ws",
-                "path": cfg.path or "/",
-                "headers": {"Host": host_hdr},
-            }
-        elif net == "grpc":
-            outbound["transport"] = {
-                "type": "grpc",
-                "service_name": cfg.service_name or cfg.path or "grpc",
-            }
-        elif net == "httpupgrade":
-            host_hdr = cfg.host_header if (cfg.host_header and not cfg.host_header.startswith("/")) else sni
-            outbound["transport"] = {
-                "type": "httpupgrade",
-                "path": cfg.path or "/",
-                "host": host_hdr,
-            }
         return outbound
 
     if proto in ("hysteria2", "hy2"):
@@ -768,17 +888,16 @@ def build_sing_box_outbound(cfg: ParsedConfig, tag: str = "proxy") -> dict | Non
         tls_dict = {
             "enabled": True,
             "server_name": sni,
-            "insecure": True,
+            "insecure": cfg.allow_insecure,
         }
-        if cfg.alpn:
-            alpn_list = [a.strip() for a in cfg.alpn.split(",") if a.strip()]
-            if alpn_list:
-                tls_dict["alpn"] = alpn_list
+        alpn_list = _parse_alpn_list(cfg.alpn)
+        if alpn_list:
+            tls_dict["alpn"] = alpn_list
         outbound["tls"] = tls_dict
-        if cfg.obfs:
+        if (cfg.obfs or "").lower() == "salamander" and (cfg.obfs_password or "").strip():
             outbound["obfs"] = {
-                "type": cfg.obfs,
-                "password": cfg.obfs_password or "",
+                "type": "salamander",
+                "password": cfg.obfs_password.strip(),
             }
         return outbound
 
@@ -790,51 +909,94 @@ def build_xray_outbound(cfg: ParsedConfig, tag: str = "proxy") -> dict | None:
     proto = (cfg.protocol or "").lower()
     if proto not in ("vless", "trojan"):
         return None
-    sec = (cfg.security or "tls").lower()
-    if proto == "vless" and sec == "reality" and not cfg.public_key:
+    if proto == "vless" and not _is_valid_uuid(cfg.uuid):
+        return None
+    if proto == "trojan" and not (cfg.uuid or "").strip():
         return None
 
+    sec = (cfg.security or "tls").lower()
     net = (cfg.network_type or "tcp").lower()
     if net not in _VALID_XRAY_NETS:
         return None
     xray_net = "tcp" if net in ("", "tcp", "raw") else ("xhttp" if net in ("xhttp", "splithttp") else net)
+
+    sid: str | None = ""
+    if sec == "reality":
+        if xray_net not in _VALID_XRAY_REALITY_NETS:
+            return None
+        if not _is_valid_reality_pbk(cfg.public_key):
+            return None
+        sid = _sanitize_short_id(cfg.short_id)
+        if sid is None:
+            return None
+
     sni = cfg.sni or cfg.host
     fp = _normalize_fingerprint(cfg.fingerprint)
+    host_hdr = cfg.host_header if (cfg.host_header and not cfg.host_header.startswith("/")) else sni
 
     stream: dict = {"network": xray_net}
-    if xray_net == "ws":
-        host_hdr = cfg.host_header if (cfg.host_header and not cfg.host_header.startswith("/")) else sni
-        stream["wsSettings"] = {"path": cfg.path or "/", "headers": {"Host": host_hdr}}
+    if xray_net == "tcp" and (cfg.header_type or "").lower() == "http":
+        stream["tcpSettings"] = {
+            "header": {
+                "type": "http",
+                "request": {
+                    "path": [cfg.path or "/"],
+                    "headers": {"Host": [host_hdr]},
+                },
+            }
+        }
+    elif xray_net == "ws":
+        stream["wsSettings"] = {"path": cfg.path or "/", "host": host_hdr}
     elif xray_net == "grpc":
-        stream["grpcSettings"] = {"serviceName": cfg.service_name or cfg.path or "grpc"}
+        grpc_cfg: dict = {"serviceName": cfg.service_name or cfg.path or "grpc"}
+        if (cfg.mode or "").lower() == "multi":
+            grpc_cfg["multiMode"] = True
+        stream["grpcSettings"] = grpc_cfg
     elif xray_net == "httpupgrade":
-        host_hdr = cfg.host_header if (cfg.host_header and not cfg.host_header.startswith("/")) else sni
         stream["httpupgradeSettings"] = {"path": cfg.path or "/", "host": host_hdr}
     elif xray_net == "xhttp":
-        xhttp_cfg: dict = {"path": cfg.path or "/", "mode": cfg.mode or "auto"}
+        mode_val = (cfg.mode or "auto").lower()
+        if mode_val not in _VALID_XHTTP_MODES:
+            mode_val = "auto"
+        xhttp_cfg: dict = {"path": cfg.path or "/", "mode": mode_val}
         if cfg.host_header and not cfg.host_header.startswith("/"):
             xhttp_cfg["host"] = cfg.host_header
+        if cfg.extra:
+            try:
+                parsed_extra = json.loads(cfg.extra)
+                if isinstance(parsed_extra, dict) and parsed_extra:
+                    xhttp_cfg["extra"] = _coerce_int_floats(parsed_extra)
+            except Exception:
+                pass
         stream["xhttpSettings"] = xhttp_cfg
 
     if sec == "reality":
         stream["security"] = "reality"
-        stream["realitySettings"] = {
+        r_cfg: dict = {
             "serverName": sni,
             "fingerprint": fp,
-            "publicKey": cfg.public_key,
-            "shortId": cfg.short_id or "",
+            "publicKey": cfg.public_key.strip(),
+            "shortId": sid or "",
         }
+        if cfg.spider_x:
+            r_cfg["spiderX"] = cfg.spider_x
+        stream["realitySettings"] = r_cfg
     elif sec == "tls":
         stream["security"] = "tls"
         tls_cfg: dict = {"serverName": sni, "fingerprint": fp}
-        if cfg.pin_sha256:
-            tls_cfg["pinnedPeerCertSha256"] = cfg.pin_sha256
+        alpn_list = _parse_alpn_list(cfg.alpn)
+        if alpn_list:
+            tls_cfg["alpn"] = alpn_list
+        clean_pin = _sanitize_hex_pin(cfg.pin_sha256)
+        if clean_pin:
+            tls_cfg["pinnedPeerCertSha256"] = clean_pin
         stream["tlsSettings"] = tls_cfg
 
     if proto == "vless":
-        user: dict = {"id": cfg.uuid, "encryption": "none"}
-        if cfg.flow and xray_net == "tcp":
-            user["flow"] = cfg.flow
+        user: dict = {"id": cfg.uuid.strip(), "encryption": "none"}
+        flow_l = (cfg.flow or "").strip().lower()
+        if flow_l.startswith("xtls-rprx-vision") and xray_net == "tcp" and sec in ("tls", "reality"):
+            user["flow"] = flow_l
         return {
             "tag": tag,
             "protocol": "vless",
@@ -851,131 +1013,111 @@ def build_xray_outbound(cfg: ParsedConfig, tag: str = "proxy") -> dict | None:
     }
 
 
-def _probe_batch_sing_box_sync(
-    items: list[tuple[NodeCheckResult, dict]],
-    timeout: float,
-    test_url: str,
-    concurrency: int,
-    progress_cb: Callable[[NodeCheckResult], None] | None = None,
-) -> None:
-    """Probe a batch of nodes using ONE persistent sing-box Clash API instance."""
-    sb = find_sing_box_executable()
-    if not sb or not items:
-        return
+def build_full_client_configs(
+    cfg: ParsedConfig,
+    socks_port: int = 10808,
+    http_port: int = 10809,
+) -> dict[str, dict | None]:
+    """Build complete runnable Xray and sing-box client configs (with SOCKS5 + HTTP inbounds)."""
+    xr_ob = build_xray_outbound(cfg, tag="proxy")
+    sb_ob = build_sing_box_outbound(cfg, tag="proxy")
 
-    api_port = _reserve_free_port()
-    outbounds = [ob for _, ob in items]
-    sb_config = {
-        "log": {"level": "error"},
-        "experimental": {"clash_api": {"external_controller": f"127.0.0.1:{api_port}"}},
-        "outbounds": outbounds,
+    xray_cfg = (
+        {
+            "log": {"loglevel": "warning"},
+            "inbounds": [
+                {"tag": "socks-in", "listen": "127.0.0.1", "port": socks_port, "protocol": "socks", "settings": {"udp": True}},
+                {"tag": "http-in", "listen": "127.0.0.1", "port": http_port, "protocol": "http"},
+            ],
+            "outbounds": [
+                xr_ob,
+                {"tag": "direct", "protocol": "freedom"},
+                {"tag": "block", "protocol": "blackhole"},
+            ],
+            "routing": {
+                "domainStrategy": "IPIfNonMatch",
+                "rules": [{"type": "field", "ip": ["geoip:private"], "outboundTag": "direct"}],
+            },
+        }
+        if xr_ob
+        else None
+    )
+
+    sing_box_cfg = (
+        {
+            "log": {"level": "warn"},
+            "inbounds": [
+                {"type": "socks", "tag": "socks-in", "listen": "127.0.0.1", "listen_port": socks_port},
+                {"type": "http", "tag": "http-in", "listen": "127.0.0.1", "listen_port": http_port},
+            ],
+            "outbounds": [
+                sb_ob,
+                {"type": "direct", "tag": "direct"},
+            ],
+            "route": {
+                "rules": [{"ip_is_private": True, "outbound": "direct"}],
+                "final": "proxy",
+            },
+        }
+        if sb_ob
+        else None
+    )
+
+    return {
+        "xray_outbound": xr_ob,
+        "sing_box_outbound": sb_ob,
+        "xray_config": xray_cfg,
+        "sing_box_config": sing_box_cfg,
     }
 
-    cfg_path = ""
-    proc: subprocess.Popen | None = None
+
+PROBE_URL = "https://cp.cloudflare.com/generate_204"
+
+
+@lru_cache(maxsize=1)
+def _probe_context() -> ssl.SSLContext:
+    return ssl.create_default_context()
+
+
+def _tunnel_status(port: int, url: str, timeout: float) -> int:
+    """Force CONNECT through the selected local inbound, even with NO_PROXY=*."""
+    target = urllib.parse.urlsplit(url)
+    if target.scheme != "https" or not target.hostname:
+        raise ValueError("HTTPS probe required")
+    conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=timeout, context=_probe_context())
     try:
-        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as f:
-            json.dump(sb_config, f)
-            cfg_path = f.name
-
-        proc = subprocess.Popen(
-            [sb, "run", "-c", cfg_path],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        ready = False
-        for _ in range(60):
-            if proc.poll() is not None:
-                break
-            try:
-                with _LOCAL_OPENER.open(f"http://127.0.0.1:{api_port}/version", timeout=0.4) as r:
-                    if r.status == 200:
-                        ready = True
-                        break
-            except Exception:
-                time.sleep(0.1)
-
-        if not ready:
-            # If sing-box failed to boot on a huge batch (e.g. one malformed field), split cleanly
-            if len(items) > 1:
-                mid = len(items) // 2
-                _probe_batch_sing_box_sync(items[:mid], timeout, test_url, concurrency, progress_cb)
-                _probe_batch_sing_box_sync(items[mid:], timeout, test_url, concurrency, progress_cb)
-            else:
-                res = items[0][0]
-                res.http_ok = False
-                res.http_delay_ms = 9999.0
-                res.http_probe_msg = "Core init error"
-                if progress_cb:
-                    progress_cb(res)
-            return
-
-        encoded_url = urllib.parse.quote(test_url, safe="")
-        timeout_ms = max(1000, int(timeout * 1000))
-
-        def query_one(pair: tuple[NodeCheckResult, dict]) -> None:
-            res, ob = pair
-            tag = ob["tag"]
-            api_url = f"http://127.0.0.1:{api_port}/proxies/{urllib.parse.quote(tag, safe='')}/delay?timeout={timeout_ms}&url={encoded_url}"
-            try:
-                with _LOCAL_OPENER.open(api_url, timeout=timeout + 1.5) as resp:
-                    data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-                    delay = float(data.get("delay", 0))
-                    if delay > 0:
-                        res.http_ok = True
-                        res.http_delay_ms = round(delay, 1)
-                        res.http_probe_msg = f"204 OK ({delay:.0f}ms)"
-                    else:
-                        res.http_ok = False
-                        res.http_delay_ms = 9999.0
-                        res.http_probe_msg = "Empty delay"
-            except urllib.error.HTTPError as exc:
-                body = exc.read().decode("utf-8", errors="ignore")
-                msg = "Timeout"
-                try:
-                    msg = json.loads(body).get("message", msg)
-                except Exception:
-                    pass
-                res.http_ok = False
-                res.http_delay_ms = 9999.0
-                res.http_probe_msg = str(msg)[:24]
-            except Exception as exc:
-                res.http_ok = False
-                res.http_delay_ms = 9999.0
-                res.http_probe_msg = str(exc)[:24]
-            finally:
-                if progress_cb:
-                    progress_cb(res)
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(concurrency, len(items)))) as pool:
-            list(pool.map(query_one, items))
+        conn.set_tunnel(target.hostname, target.port or 443)
+        path = urllib.parse.urlunsplit(("", "", target.path or "/", target.query, ""))
+        conn.request("GET", path, headers={"User-Agent": _BROWSER_UA, "Connection": "close"})
+        # http.client returns the first response without following redirects.
+        with conn.getresponse() as response:
+            return response.status
     finally:
-        if proc is not None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=2)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-        if cfg_path and os.path.exists(cfg_path):
-            try:
-                os.unlink(cfg_path)
-            except Exception:
-                pass
+        conn.close()
 
 
-def _probe_batch_xray_sync(
+def _probe_batch_sync(
+    core: str,
     items: list[tuple[NodeCheckResult, dict]],
     timeout: float,
     test_url: str,
     concurrency: int,
     progress_cb: Callable[[NodeCheckResult], None] | None = None,
 ) -> None:
-    """Probe a batch of nodes (such as VLESS xhttp) using ONE Xray multi-inbound process."""
-    xr = find_xray_executable()
-    if not xr or not items:
+    """Route each inbound exclusively to its own outbound and check the actual response."""
+    is_xray = core == "xray"
+    executable = find_xray_executable() if is_xray else find_sing_box_executable()
+    if not items:
+        return
+    if not executable:
+        for res, _ in items:
+            res.http_ok, res.http_delay_ms, res.http_probe_msg = False, 9999.0, "No core"
+            if progress_cb:
+                progress_cb(res)
+        return
+    if len(items) > 75:
+        for start in range(0, len(items), 75):
+            _probe_batch_sync(core, items[start:start + 75], timeout, test_url, concurrency, progress_cb)
         return
 
     inbounds: list[dict] = []
@@ -983,37 +1125,47 @@ def _probe_batch_xray_sync(
     rules: list[dict] = []
     port_items: list[tuple[int, NodeCheckResult]] = []
 
+    ports = set()
     for idx, (res, ob) in enumerate(items):
         port = _reserve_free_port()
+        while port in ports:
+            port = _reserve_free_port()
+        ports.add(port)
         in_tag = f"in_{idx}"
-        out_tag = ob["tag"]
-        inbounds.append({"tag": in_tag, "port": port, "listen": "127.0.0.1", "protocol": "http"})
+        inbound = {"tag": in_tag, "listen": "127.0.0.1"}
+        if is_xray:
+            inbound.update(protocol="http", port=port)
+            rules.append({"type": "field", "inboundTag": [in_tag], "outboundTag": ob["tag"]})
+        else:
+            inbound.update(type="http", listen_port=port)
+            rules.append({"inbound": [in_tag], "action": "route", "outbound": ob["tag"]})
+        inbounds.append(inbound)
         outbounds.append(ob)
-        rules.append({"type": "field", "inboundTag": [in_tag], "outboundTag": out_tag})
         port_items.append((port, res))
 
-    xcfg = {
-        "log": {"loglevel": "error"},
-        "inbounds": inbounds,
-        "outbounds": outbounds,
-        "routing": {"domainStrategy": "AsIs", "rules": rules},
-    }
+    config = {"inbounds": inbounds, "outbounds": outbounds}
+    if is_xray:
+        config["log"] = {"loglevel": "error"}
+        config["routing"] = {"domainStrategy": "AsIs", "rules": rules}
+    else:
+        config["log"] = {"level": "error"}
+        config["route"] = {"rules": rules}
 
     cfg_path = ""
     proc: subprocess.Popen | None = None
     try:
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as f:
-            json.dump(xcfg, f)
+            json.dump(config, f)
             cfg_path = f.name
 
         proc = subprocess.Popen(
-            [xr, "run", "-c", cfg_path],
+            [executable, "run", "-c", cfg_path],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
         first_port = port_items[0][0]
         ready = False
-        for _ in range(40):
+        for _ in range(50 if is_xray else 280):
             if proc.poll() is not None:
                 break
             try:
@@ -1026,38 +1178,36 @@ def _probe_batch_xray_sync(
         if not ready:
             if len(items) > 1:
                 mid = len(items) // 2
-                _probe_batch_xray_sync(items[:mid], timeout, test_url, concurrency, progress_cb)
-                _probe_batch_xray_sync(items[mid:], timeout, test_url, concurrency, progress_cb)
+                _probe_batch_sync(core, items[:mid], timeout, test_url, concurrency, progress_cb)
+                _probe_batch_sync(core, items[mid:], timeout, test_url, concurrency, progress_cb)
             else:
                 res = items[0][0]
                 res.http_ok = False
                 res.http_delay_ms = 9999.0
-                res.http_probe_msg = "Xray init error"
+                res.http_probe_msg = f"{core} init error"
+                res.core_used = core
                 if progress_cb:
                     progress_cb(res)
             return
 
         def probe_one(pair: tuple[int, NodeCheckResult]) -> None:
             port, res = pair
-            opener = urllib.request.build_opener(
-                urllib.request.ProxyHandler({"http": f"http://127.0.0.1:{port}", "https": f"http://127.0.0.1:{port}"})
-            )
+            res.core_used = core
+            res.http_ok = False
+            res.http_delay_ms = 9999.0
             t0 = time.perf_counter()
             try:
-                with opener.open(test_url, timeout=timeout) as resp:
-                    dt = (time.perf_counter() - t0) * 1000.0
-                    if 200 <= resp.status < 400:
-                        res.http_ok = True
-                        res.http_delay_ms = round(dt, 1)
-                        res.http_probe_msg = f"{resp.status} OK ({dt:.0f}ms)"
-                    else:
-                        res.http_ok = False
-                        res.http_delay_ms = 9999.0
-                        res.http_probe_msg = f"HTTP {resp.status}"
+                status = _tunnel_status(port, test_url, timeout)
+                if status == 204:
+                    res.http_ok = True
+                    res.http_delay_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                    res.http_probe_msg = f"204 OK ({res.http_delay_ms:.0f}ms)"
+                else:
+                    res.http_probe_msg = f"HTTP {status}, expected 204"
+            except TimeoutError:
+                res.http_probe_msg = "Tunnel Timeout"
             except Exception as exc:
-                res.http_ok = False
-                res.http_delay_ms = 9999.0
-                res.http_probe_msg = str(exc)[:24]
+                res.http_probe_msg = str(exc)[:60] or type(exc).__name__
             finally:
                 if progress_cb:
                     progress_cb(res)
@@ -1084,12 +1234,12 @@ def _probe_batch_xray_sync(
 def probe_proxy_http_sync(
     cfg: ParsedConfig,
     timeout: float = 4.0,
-    test_url: str = "http://cp.cloudflare.com/generate_204",
+    test_url: str = PROBE_URL,
 ) -> tuple[bool, float, str]:
     """
     Perform a real end-to-end HTTP proxy delay test.
-    Routes xhttp/splithttp to Xray; VLESS/Trojan/Hysteria2 to sing-box Clash API (with Xray fallback);
-    falls back to pure Python socket probe for Trojan TLS if no core binaries exist.
+    Prefers Xray (0.3s boot) for VLESS/Trojan (all transports except h2);
+    uses sing-box for Hysteria2, h2 or fallback. Requires an actual proxy core.
     Returns: (success: bool, delay_ms: float, detail: str)
     """
     dummy_res = NodeCheckResult(
@@ -1103,74 +1253,33 @@ def probe_proxy_http_sync(
         quality_tier="⚡ ULTRA",
     )
 
-    net = (cfg.network_type or "").lower()
     sb = find_sing_box_executable()
     xr = find_xray_executable()
 
-    # 1. XHTTP / splithttp -> Xray natively
-    if net in ("xhttp", "splithttp") and xr:
+    # 1. Xray first for VLESS / Trojan (0.3s boot + xhttp + reliable WS/TLS)
+    if xr and cfg.protocol in ("vless", "trojan"):
         ob = build_xray_outbound(cfg, tag="proxy")
         if ob:
-            _probe_batch_xray_sync([(dummy_res, ob)], timeout=timeout, test_url=test_url, concurrency=1)
-            return dummy_res.http_ok, dummy_res.http_delay_ms, dummy_res.http_probe_msg or "Xray probe failed"
+            _probe_batch_sync("xray", [(dummy_res, ob)], timeout=timeout, test_url=test_url, concurrency=1)
+            if dummy_res.http_ok or not sb:
+                return dummy_res.http_ok, dummy_res.http_delay_ms, dummy_res.http_probe_msg or "Xray probe failed"
 
-    # 2. sing-box Clash API (true proxy delay excluding startup time!)
+    # 2. sing-box multi-inbound (Hysteria2, h2, or fallback)
     if sb:
         ob = build_sing_box_outbound(cfg, tag="proxy")
         if ob:
-            _probe_batch_sing_box_sync([(dummy_res, ob)], timeout=timeout, test_url=test_url, concurrency=1)
-            if dummy_res.http_ok or not xr:
-                return dummy_res.http_ok, dummy_res.http_delay_ms, dummy_res.http_probe_msg or "Proxy probe failed"
+            _probe_batch_sync("sing-box", [(dummy_res, ob)], timeout=timeout, test_url=test_url, concurrency=1)
+            return dummy_res.http_ok, dummy_res.http_delay_ms, dummy_res.http_probe_msg or "Proxy probe failed"
 
-    # 3. Xray fallback for VLESS / Trojan
-    if xr:
-        ob = build_xray_outbound(cfg, tag="proxy")
-        if ob:
-            _probe_batch_xray_sync([(dummy_res, ob)], timeout=timeout, test_url=test_url, concurrency=1)
-            return dummy_res.http_ok, dummy_res.http_delay_ms, dummy_res.http_probe_msg or "Xray probe failed"
-
-    # 4. Pure Python Fallback for Trojan TLS
-    if cfg.protocol == "trojan" and cfg.security == "tls":
-        try:
-            t0 = time.perf_counter()
-            ctx = ssl.create_default_context()
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
-
-            s = socket.socket()
-            s.settimeout(timeout)
-            s.connect((cfg.host, cfg.port))
-            ss = ctx.wrap_socket(s, server_hostname=cfg.sni or cfg.host)
-
-            auth_hex = hashlib.sha224(cfg.uuid.encode("utf-8")).hexdigest().encode("ascii")
-            target_host = b"cp.cloudflare.com"
-            target_port = 80
-            req = (
-                auth_hex
-                + b"\r\n\x01\x03"
-                + bytes([len(target_host)])
-                + target_host
-                + struct.pack(">H", target_port)
-                + b"\r\n"
-                + b"GET /generate_204 HTTP/1.1\r\nHost: cp.cloudflare.com\r\nUser-Agent: curl/8.0\r\nConnection: close\r\n\r\n"
-            )
-            ss.sendall(req)
-            resp = ss.recv(512)
-            dt = (time.perf_counter() - t0) * 1000.0
-            ss.close()
-            if resp.startswith(b"HTTP/1."):
-                return True, round(dt, 1), f"HTTP OK ({dt:.0f}ms)"
-            return False, 9999.0, "Invalid HTTP response"
-        except Exception as exc:
-            return False, 9999.0, str(exc)[:40]
-
+    if dummy_res.http_probe_msg:
+        return False, 9999.0, dummy_res.http_probe_msg
     return False, 9999.0, "No probe engine"
 
 
 async def probe_proxy_http(
     cfg: ParsedConfig,
     timeout: float = 4.0,
-    test_url: str = "http://cp.cloudflare.com/generate_204",
+    test_url: str = PROBE_URL,
 ) -> tuple[bool, float, str]:
     """Async wrapper for HTTP proxy delay test."""
     loop = asyncio.get_running_loop()
@@ -1182,6 +1291,8 @@ def _select_diverse_probe_candidates(alive: list[NodeCheckResult], limit: int) -
     Pick top alive candidates while avoiding wasting the entire HTTP probe budget
     on identical clones from a single /24 subnet or UUID cluster.
     """
+    if limit <= 0:
+        return []
     if len(alive) <= limit:
         return list(alive)
 
@@ -1215,16 +1326,16 @@ async def probe_nodes_http_batch(
     top_n: int = 40,
     concurrency: int = 24,
     progress_cb: Callable[[int, int, NodeCheckResult], None] | None = None,
-    test_url: str = "http://cp.cloudflare.com/generate_204",
+    test_url: str = PROBE_URL,
     timeout: float = 4.0,
     smart_select: bool = True,
 ) -> list[NodeCheckResult]:
     """
     Probe top alive nodes with real end-to-end HTTP proxy delay test using
-    high-speed dual-core batch execution (sing-box Clash API + Xray multi-inbound).
+    high-speed dual-core batch execution (Xray multi-inbound + sing-box multi-inbound).
     """
     alive_all = [r for r in results if r.alive]
-    if not alive_all:
+    if not alive_all or top_n <= 0:
         return results
 
     candidates = _select_diverse_probe_candidates(alive_all, top_n) if smart_select else alive_all[:top_n]
@@ -1239,33 +1350,18 @@ async def probe_nodes_http_batch(
 
     for idx, res in enumerate(candidates):
         tag = f"n{idx}"
-        net = (res.config.network_type or "").lower()
-        if net in ("xhttp", "splithttp"):
-            ob = build_xray_outbound(res.config, tag=tag) if xr else None
-            if ob:
-                xr_items.append((res, ob))
-            else:
-                fallback_items.append(res)
-        elif sb:
-            ob = build_sing_box_outbound(res.config, tag=tag)
-            if ob:
-                sb_items.append((res, ob))
-            elif xr:
-                xob = build_xray_outbound(res.config, tag=tag)
-                if xob:
-                    xr_items.append((res, xob))
-                else:
-                    fallback_items.append(res)
-            else:
-                fallback_items.append(res)
-        elif xr:
+        # Prefer Xray (0.3s boot) for VLESS/Trojan; sing-box for Hysteria2/h2/fallback
+        if xr and res.config.protocol in ("vless", "trojan"):
             xob = build_xray_outbound(res.config, tag=tag)
             if xob:
                 xr_items.append((res, xob))
-            else:
-                fallback_items.append(res)
-        else:
-            fallback_items.append(res)
+                continue
+        if sb:
+            ob = build_sing_box_outbound(res.config, tag=tag)
+            if ob:
+                sb_items.append((res, ob))
+                continue
+        fallback_items.append(res)
 
     total = len(candidates)
     done_count = 0
@@ -1282,7 +1378,7 @@ async def probe_nodes_http_batch(
         tasks.append(
             loop.run_in_executor(
                 None,
-                _probe_batch_sing_box_sync,
+                _probe_batch_sync, "sing-box",
                 sb_items,
                 timeout,
                 test_url,
@@ -1294,11 +1390,11 @@ async def probe_nodes_http_batch(
         tasks.append(
             loop.run_in_executor(
                 None,
-                _probe_batch_xray_sync,
+                _probe_batch_sync, "xray",
                 xr_items,
                 timeout,
                 test_url,
-                min(concurrency, 20),
+                max(concurrency, 45),
                 on_one_done,
             )
         )
@@ -1306,21 +1402,14 @@ async def probe_nodes_http_batch(
     if tasks:
         await asyncio.gather(*tasks)
 
-    if fallback_items:
-        sem = asyncio.Semaphore(4)
+    # No compatible outbound was built. Never try a different transport or
+    # a raw socket with weaker authentication as a substitute.
+    for r in fallback_items:
+        r.http_ok, r.http_delay_ms, r.http_probe_msg = False, 9999.0, "No probe engine"
+        on_one_done(r)
 
-        async def fb_worker(r: NodeCheckResult) -> None:
-            nonlocal done_count
-            async with sem:
-                ok, delay_ms, msg = await probe_proxy_http(r.config, timeout=timeout, test_url=test_url)
-                r.http_ok = ok
-                r.http_delay_ms = delay_ms
-                r.http_probe_msg = msg
-                done_count += 1
-                if progress_cb:
-                    progress_cb(done_count, total, r)
-
-        await asyncio.gather(*(fb_worker(r) for r in fallback_items))
+    for r in candidates:
+        r.update_grade()
 
     # Re-sort results: HTTP verified alive first (sorted by HTTP delay), then TLS alive, then remaining alive
     results.sort(
@@ -1337,13 +1426,13 @@ async def probe_nodes_http_batch(
 
 
 def _run_temp_http_proxy(cfg: ParsedConfig) -> tuple[subprocess.Popen | None, int, str]:
-    """Start a temporary local HTTP proxy for single-node speed/exit-IP checks."""
+    """Start a temporary local HTTP proxy for single-node speed/exit-IP/unblock checks."""
     xr = find_xray_executable()
     sb = find_sing_box_executable()
     port = _reserve_free_port()
     net = (cfg.network_type or "").lower()
 
-    # Prefer Xray for VLESS/Trojan (0.28s boot), sing-box for Hysteria2 or fallback
+    # Prefer Xray for VLESS/Trojan (0.3s boot), sing-box for Hysteria2 or fallback
     if xr and cfg.protocol in ("vless", "trojan"):
         ob = build_xray_outbound(cfg, tag="proxy")
         if ob:
@@ -1356,7 +1445,7 @@ def _run_temp_http_proxy(cfg: ParsedConfig) -> tuple[subprocess.Popen | None, in
                 json.dump(xcfg, f)
                 cfg_path = f.name
             proc = subprocess.Popen([xr, "run", "-c", cfg_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            for _ in range(30):
+            for _ in range(40):
                 if proc.poll() is not None:
                     break
                 try:
@@ -1364,8 +1453,15 @@ def _run_temp_http_proxy(cfg: ParsedConfig) -> tuple[subprocess.Popen | None, in
                         return proc, port, cfg_path
                 except Exception:
                     time.sleep(0.05)
-            proc.terminate()
-            return None, 0, cfg_path
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            if os.path.exists(cfg_path):
+                try:
+                    os.unlink(cfg_path)
+                except Exception:
+                    pass
 
     if sb and net not in ("xhttp", "splithttp"):
         ob = build_sing_box_outbound(cfg, tag="proxy")
@@ -1379,7 +1475,7 @@ def _run_temp_http_proxy(cfg: ParsedConfig) -> tuple[subprocess.Popen | None, in
                 json.dump(sb_cfg, f)
                 cfg_path = f.name
             proc = subprocess.Popen([sb, "run", "-c", cfg_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            for _ in range(50):
+            for _ in range(140):
                 if proc.poll() is not None:
                     break
                 try:
@@ -1387,16 +1483,125 @@ def _run_temp_http_proxy(cfg: ParsedConfig) -> tuple[subprocess.Popen | None, in
                         return proc, port, cfg_path
                 except Exception:
                     time.sleep(0.1)
-            proc.terminate()
-            return None, 0, cfg_path
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            if os.path.exists(cfg_path):
+                try:
+                    os.unlink(cfg_path)
+                except Exception:
+                    pass
 
     return None, 0, ""
 
 
+def _measure_throughput_via_opener(
+    opener: urllib.request.OpenerDirector,
+    byte_limit: int = 1048576,
+    timeout: float = 4.5,
+) -> tuple[bool, float, int, float, str]:
+    """Measure real download throughput through an HTTP proxy opener using browser UA."""
+    test_urls = [
+        f"https://speed.cloudflare.com/__down?bytes={byte_limit}",
+        f"http://speed.cloudflare.com/__down?bytes={min(byte_limit, 524288)}",
+        "https://proof.ovh.net/files/1Mb.dat",
+    ]
+    headers = {"User-Agent": _BROWSER_UA, "Accept": "*/*"}
+    for idx, url in enumerate(test_urls):
+        per_req_timeout = timeout if idx == 0 else min(3.5, timeout)
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            total_bytes = 0
+            with opener.open(req, timeout=per_req_timeout) as resp:
+                if resp.status >= 400:
+                    continue
+                t_dl0 = time.perf_counter()
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    total_bytes += len(chunk)
+                    if total_bytes >= byte_limit or (time.perf_counter() - t_dl0) >= per_req_timeout:
+                        break
+                dt = max(0.015, time.perf_counter() - t_dl0)
+            if total_bytes >= 16384:
+                mbps = round((total_bytes * 8.0) / (dt * 1_000_000.0), 2)
+                return True, mbps, total_bytes, round(dt, 2), f"{mbps:.1f} Mbps"
+        except Exception:
+            continue
+    return False, 0.0, 0, 0.0, "Speed test failed"
+
+
+def _lookup_exit_ip_via_opener(
+    opener: urllib.request.OpenerDirector,
+    timeout: float = 3.2,
+) -> tuple[bool, str, str, str, str]:
+    """
+    Query exit IP, country display, ISP, and AS through an active HTTP proxy opener.
+    Uses multi-provider fallback (ip-api.com -> api.ip.sb -> ipwho.is -> ifconfig.me).
+    Returns: (ok, ip, country_display, isp, asn)
+    """
+    headers = {"User-Agent": "curl/8.7.1", "Accept": "application/json,*/*"}
+    providers = ("ip-api", "ip.sb", "ipwho", "ifconfig")
+    for prov in providers:
+        try:
+            if prov == "ip-api":
+                req = urllib.request.Request(
+                    "http://ip-api.com/json/?fields=status,query,country,countryCode,isp,as",
+                    headers=headers,
+                )
+                with opener.open(req, timeout=timeout) as r:
+                    d = json.loads(r.read().decode("utf-8", errors="ignore"))
+                    if d.get("status") == "success" and d.get("query"):
+                        cc = (d.get("countryCode") or "").lower()
+                        ru_name = COUNTRY_RU_NAMES.get(cc, d.get("country", cc.upper()))
+                        return (
+                            True,
+                            str(d.get("query", "")),
+                            f"{_code_to_flag(cc)} {ru_name}",
+                            str(d.get("isp", "")),
+                            str(d.get("as", "")),
+                        )
+            elif prov == "ip.sb":
+                req = urllib.request.Request("https://api.ip.sb/geoip", headers=headers)
+                with opener.open(req, timeout=timeout) as r:
+                    d = json.loads(r.read().decode("utf-8", errors="ignore"))
+                    if d.get("ip"):
+                        cc = (d.get("country_code") or "").lower()
+                        ru_name = COUNTRY_RU_NAMES.get(cc, d.get("country", cc.upper()))
+                        asn_num = d.get("asn")
+                        asn_org = str(d.get("asn_organization") or d.get("organization") or "")
+                        as_str = f"AS{asn_num} {asn_org}".strip() if asn_num else asn_org
+                        isp_str = str(d.get("asn_organization") or d.get("isp") or d.get("organization") or "")
+                        return True, str(d["ip"]), f"{_code_to_flag(cc)} {ru_name}", isp_str, as_str
+            elif prov == "ipwho":
+                req = urllib.request.Request("https://ipwho.is/", headers=headers)
+                with opener.open(req, timeout=timeout) as r:
+                    d = json.loads(r.read().decode("utf-8", errors="ignore"))
+                    if d.get("success") and d.get("ip"):
+                        cc = (d.get("country_code") or "").lower()
+                        ru_name = COUNTRY_RU_NAMES.get(cc, d.get("country", cc.upper()))
+                        conn = d.get("connection") or {}
+                        asn_num = conn.get("asn")
+                        isp_str = str(conn.get("isp") or conn.get("org") or "")
+                        as_str = f"AS{asn_num} {isp_str}".strip() if asn_num else isp_str
+                        return True, str(d["ip"]), f"{_code_to_flag(cc)} {ru_name}", isp_str, as_str
+            else:
+                req = urllib.request.Request("http://ifconfig.me/ip", headers={"User-Agent": "curl/8.7.1"})
+                with opener.open(req, timeout=min(2.5, timeout)) as r:
+                    ip = r.read().decode("utf-8", errors="ignore").strip()
+                    if _is_ipv4_or_ipv6(ip):
+                        return True, ip, "🌐", "", ""
+        except Exception:
+            continue
+    return False, "", "", "Exit IP lookup failed", ""
+
+
 def measure_node_speed_sync(
     cfg: ParsedConfig,
-    byte_limit: int = 524288,
-    timeout: float = 6.0,
+    byte_limit: int = 1048576,
+    timeout: float = 4.5,
 ) -> tuple[bool, float, int, float, str]:
     """
     Download a payload through the proxy to measure real throughput (Mbps).
@@ -1410,31 +1615,7 @@ def measure_node_speed_sync(
         opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({"http": f"http://127.0.0.1:{port}", "https": f"http://127.0.0.1:{port}"})
         )
-        test_urls = [
-            f"https://speed.cloudflare.com/__down?bytes={byte_limit}",
-            f"http://speed.cloudflare.com/__down?bytes={byte_limit}",
-            "http://proof.ovh.net/files/1Mb.dat",
-            "https://fsn1-speed.hetzner.com/100MB.bin",
-        ]
-        for url in test_urls:
-            try:
-                t0 = time.perf_counter()
-                total_bytes = 0
-                with opener.open(url, timeout=timeout) as resp:
-                    while True:
-                        chunk = resp.read(32768)
-                        if not chunk:
-                            break
-                        total_bytes += len(chunk)
-                        if total_bytes >= byte_limit or time.perf_counter() - t0 > timeout:
-                            break
-                dt = max(0.01, time.perf_counter() - t0)
-                if total_bytes > 0:
-                    mbps = round((total_bytes * 8.0) / (dt * 1_000_000.0), 2)
-                    return True, mbps, total_bytes, round(dt, 2), f"{mbps:.1f} Mbps"
-            except Exception:
-                continue
-        return False, 0.0, 0, 0.0, "Speed test failed"
+        return _measure_throughput_via_opener(opener, byte_limit=byte_limit, timeout=timeout)
     finally:
         if proc is not None:
             try:
@@ -1454,8 +1635,8 @@ def measure_node_speed_sync(
 
 async def measure_node_speed(
     cfg: ParsedConfig,
-    byte_limit: int = 524288,
-    timeout: float = 6.0,
+    byte_limit: int = 1048576,
+    timeout: float = 4.5,
 ) -> tuple[bool, float, int, float, str]:
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(None, measure_node_speed_sync, cfg, byte_limit, timeout)
@@ -1474,25 +1655,8 @@ def probe_proxy_exit_ip_sync(cfg: ParsedConfig, timeout: float = 4.0) -> tuple[b
         opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({"http": f"http://127.0.0.1:{port}", "https": f"http://127.0.0.1:{port}"})
         )
-        try:
-            with opener.open("http://ip-api.com/json/?fields=status,query,country,countryCode,isp", timeout=timeout) as r:
-                data = json.loads(r.read().decode("utf-8", errors="ignore"))
-                if data.get("status") == "success":
-                    cc = (data.get("countryCode") or "").lower()
-                    flag = _code_to_flag(cc)
-                    ru_name = COUNTRY_RU_NAMES.get(cc, data.get("country", cc.upper()))
-                    return True, data.get("query", ""), f"{flag} {ru_name}", data.get("isp", "")
-        except Exception:
-            pass
-
-        try:
-            with opener.open("http://ifconfig.me/ip", timeout=timeout) as r:
-                ip = r.read().decode("utf-8", errors="ignore").strip()
-                if ip:
-                    return True, ip, "🌐", ""
-        except Exception:
-            pass
-        return False, "", "", "Exit IP lookup failed"
+        ok, ip, c_disp, isp, _ = _lookup_exit_ip_via_opener(opener, timeout=timeout)
+        return ok, ip, c_disp, isp
     finally:
         if proc is not None:
             try:
@@ -1550,12 +1714,10 @@ async def check_node_advanced(
     if cfg.protocol == "hysteria2":
         try:
             loop = asyncio.get_running_loop()
-            t0 = time.perf_counter()
             res = await asyncio.wait_for(
                 loop.getaddrinfo(cfg.host, cfg.port, proto=socket.IPPROTO_UDP),
                 timeout=timeout,
             )
-            dns_time = (time.perf_counter() - t0) * 1000.0
             alive = bool(res)
             if alive:
                 # Verify UDP socket can target remote address without local routing failure
@@ -1565,23 +1727,17 @@ async def check_node_advanced(
                     sock.connect(sockaddr)
                 finally:
                     sock.close()
-            rtt = max(95.0, dns_time * 2.0)
-            tier = classify_tier(rtt, alive)
             return NodeCheckResult(
                 config=cfg,
                 alive=alive,
-                latency_ms=round(rtt, 1),
-                avg_latency_ms=round(rtt, 1),
-                jitter_ms=2.5,
-                tls_ok=alive,
-                tls_detail="UDP/QUIC DNS OK",
+                latency_ms=0.0,
+                tls_ok=False,
+                tls_detail="DNS only",
                 country_code=code,
                 country_flag=flag,
                 country_name=ru_name,
-                quality_tier=tier,
+                quality_tier="—",
                 security_tag=sec_tag,
-                sparkline="▄▅▄",
-                samples=[round(rtt, 1)],
             )
         except Exception as exc:
             return NodeCheckResult(
@@ -1816,8 +1972,9 @@ async def benchmark_nodes(
 def build_health_report(results: list[NodeCheckResult]) -> dict:
     """Generate comprehensive statistical summary and country breakdown."""
     total = len(results)
-    alive = [r for r in results if r.alive]
-    dead = [r for r in results if not r.alive]
+    alive = [r for r in results if r.verified]
+    dead = [r for r in results if r.status == "failed"]
+    untested = total - len(alive) - len(dead)
 
     pings = [r.latency_ms for r in alive]
     avg_ping = round(sum(pings) / len(pings), 1) if pings else 0.0
@@ -1884,11 +2041,18 @@ def build_health_report(results: list[NodeCheckResult]) -> dict:
     tls_alive = sum(1 for r in alive if (r.config.security or "").lower() == "tls")
     tls_verified = sum(1 for r in alive if r.tls_ok)
     http_verified = sum(1 for r in alive if r.http_ok)
+    speeds = [r.speed_mbps for r in alive if r.speed_mbps > 0]
+    avg_speed = round(sum(speeds) / len(speeds), 2) if speeds else 0.0
+    max_speed = round(max(speeds), 2) if speeds else 0.0
+    wl_count = sum(1 for r in alive if r.wl_asn)
+    s_plus_count = sum(1 for r in alive if "S+" in (r.grade or ""))
 
     return {
         "total": total,
         "alive": len(alive),
         "dead": len(dead),
+        "untested": untested,
+        "precheck_passed": sum(r.alive for r in results),
         "success_rate_pct": round((len(alive) / total * 100.0) if total else 0.0, 1),
         "avg_ping_ms": avg_ping,
         "median_ping_ms": median_ping,
@@ -1897,6 +2061,10 @@ def build_health_report(results: list[NodeCheckResult]) -> dict:
         "avg_jitter_ms": avg_jitter,
         "tls_verified": tls_verified,
         "http_verified": http_verified,
+        "avg_speed_mbps": avg_speed,
+        "max_speed_mbps": max_speed,
+        "wl_count": wl_count,
+        "s_plus_count": s_plus_count,
         "tiers": {
             "ultra": ultra_count,
             "fast": fast_count,
@@ -1934,10 +2102,15 @@ def build_health_report(results: list[NodeCheckResult]) -> dict:
                 "http_ok": r.http_ok,
                 "http_delay_ms": r.http_delay_ms,
                 "http_probe_msg": r.http_probe_msg,
+                "http_loss_pct": r.http_loss_pct,
+                "http_jitter_ms": r.http_jitter_ms,
                 "speed_mbps": r.speed_mbps,
                 "grade": r.grade,
                 "multi_ok": r.multi_ok,
                 "multi_total": r.multi_total,
+                "unblock_map": dict(r.unblock_map),
+                "bypass_verdict": r.bypass_verdict,
+                "core_used": r.core_used,
                 "exit_ip": r.exit_ip,
                 "exit_country": r.exit_country,
                 "isp": r.isp,
@@ -1949,49 +2122,59 @@ def build_health_report(results: list[NodeCheckResult]) -> dict:
 
 
 def compute_node_grade(res: NodeCheckResult) -> str:
-    """Compute composite server grade (S+ .. D) from real HTTP transit, concurrency, speed, jitter, and security."""
+    """Compute composite server grade (S+ .. D) from unblock ratio, HTTP transit, loss, speed, jitter, and security."""
     if not res.alive:
         return "💀 D"
-    if res.http_probe_msg and not res.http_ok:
-        return "🔴 D"
+    if not res.http_ok:
+        return "🔴 D" if res.status == "failed" else "—"
 
     score = 0.0
     eff_ms = res.http_delay_ms if res.http_ok else (res.latency_ms * 1.4)
-    if eff_ms < 120:
-        score += 40
-    elif eff_ms < 250:
-        score += 32
-    elif eff_ms < 450:
+    if eff_ms < 180:
+        score += 35
+    elif eff_ms < 350:
+        score += 29
+    elif eff_ms < 650:
         score += 22
-    elif eff_ms < 750:
-        score += 12
+    elif eff_ms < 1200:
+        score += 14
     else:
-        score += 4
+        score += 6
 
     if res.http_ok:
-        score += 20
+        score += 18
 
     if res.multi_total > 0:
-        score += 20.0 * (res.multi_ok / res.multi_total)
+        score += 26.0 * (res.multi_ok / res.multi_total)
     elif res.http_ok:
-        score += 10.0
+        score += 12.0
 
     if res.speed_mbps >= 15.0:
         score += 15
     elif res.speed_mbps >= 5.0:
         score += 11
     elif res.speed_mbps >= 1.5:
-        score += 6
+        score += 7
     elif res.speed_mbps > 0:
         score += 3
 
     sec_l = (res.config.security or "").lower()
     if sec_l == "reality":
-        score += 6
+        score += 5
     if res.jitter_ms <= 8.0:
         score += 4
     elif res.jitter_ms <= 25.0:
         score += 2
+
+    if res.http_loss_pct > 0:
+        score -= min(24.0, res.http_loss_pct * 0.4)
+
+    # Partial unblock nodes cannot outrank full-bypass nodes
+    if res.multi_total >= 3 and 0 < res.multi_ok < res.multi_total:
+        if res.multi_ok <= res.multi_total - 2:
+            score = min(score, 58.0)
+        else:
+            score = min(score, 73.0)
 
     if score >= 88:
         return "🏆 S+"
@@ -2006,103 +2189,205 @@ def compute_node_grade(res: NodeCheckResult) -> str:
     return "🔴 D"
 
 
-def _hardcore_stress_one_sync(res: NodeCheckResult, timeout: float = 5.0) -> NodeCheckResult:
+UNBLOCK_TARGETS: tuple[tuple[str, str], ...] = (
+    ("CF", PROBE_URL),
+    ("YT", "https://www.youtube.com/generate_204"),
+    ("DC", "https://discord.com/api/v10/gateway"),
+    ("TG", "https://telegram.org/"),
+    ("GH", "https://api.github.com/zen"),
+)
+
+
+def probe_direct_baseline_sync(timeout: float = 2.5) -> dict[str, bool]:
+    """Probe UNBLOCK_TARGETS directly (no proxy) to detect what the user's ISP/TSPU currently blocks."""
+    def _chk(pair: tuple[str, str]) -> tuple[str, bool]:
+        lbl, ep = pair
+        try:
+            req = urllib.request.Request(ep, headers={"User-Agent": _BROWSER_UA, "Accept": "*/*"})
+            with _LOCAL_OPENER.open(req, timeout=timeout) as r:
+                return lbl, r.status == 204 if ep.endswith("/generate_204") else 200 <= r.status < 300
+        except Exception:
+            return lbl, False
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(UNBLOCK_TARGETS)) as pool:
+        return dict(pool.map(_chk, UNBLOCK_TARGETS))
+
+
+async def probe_direct_baseline(timeout: float = 2.5) -> dict[str, bool]:
+    """Async wrapper for direct ISP baseline check."""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(None, probe_direct_baseline_sync, timeout)
+
+
+async def probe_sni_dpi_bypass(host: str, port: int, current_sni: str, timeout: float = 2.5) -> tuple[str, str]:
     """
-    Execute hardcore multi-target + parallel burst stress + bandwidth speed + exit IP audit
-    against a single node via its local HTTP proxy core.
+    Compare TLS ClientHello behavior with node's configured SNI vs clean Russian whitelist SNI (yandex.ru).
+    Helps diagnose whether the server IP/port is dead vs TSPU selectively blocking the configured SNI.
+    Returns: (status, human_message)
     """
+    async def _try_sni(sni_name: str) -> str:
+        try:
+            reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=timeout)
+            writer.write(build_tls_client_hello(sni_name))
+            await writer.drain()
+            try:
+                data = await asyncio.wait_for(reader.read(64), timeout=min(2.0, timeout))
+            except asyncio.TimeoutError:
+                data = None
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+            if data is None:
+                return "timeout"
+            if data == b"":
+                return "eof"
+            if data.startswith(b"\x16\x03"):
+                return "server_hello"
+            if data.startswith(b"\x15\x03"):
+                return "tls_alert"
+            return "other"
+        except ConnectionResetError:
+            return "rst"
+        except Exception:
+            return "err"
+
+    orig = await _try_sni(current_sni or host)
+    if orig in ("server_hello", "tls_alert"):
+        return "sni_ok", f"SNI '{current_sni or host}' проходит без блокировки ({orig})"
+
+    if (current_sni or "").lower() not in ("yandex.ru", "ya.ru"):
+        alt = await _try_sni("yandex.ru")
+        if alt in ("server_hello", "tls_alert"):
+            return (
+                "sni_dpi_blocked",
+                f"SNI '{current_sni or host}' режется ТСПУ ({orig}), но yandex.ru проходит! Смените SNI на белый.",
+            )
+
+    return "dpi_drop", f"TLS без ответа на порт {port} ({orig}) — возможно IP/порт фильтруется или Reality ждёт handshake"
+
+
+def format_unblock_summary(res: NodeCheckResult) -> str:
+    """Summarize service bypass capabilities for display."""
+    if not res.unblock_map:
+        return ""
+    passed = [k for k, ok in res.unblock_map.items() if ok]
+    if not passed:
+        return "Нет транзита"
+    tags: list[str] = []
+    if res.unblock_map.get("YT"):
+        tags.append("YouTube")
+    if res.unblock_map.get("DC"):
+        tags.append("Discord")
+    if res.unblock_map.get("TG"):
+        tags.append("TG")
+    if res.unblock_map.get("CF") and not tags:
+        tags.append("Web")
+    if res.wl_asn:
+        tags.append("WL-ASN")
+    return " • ".join(tags) + " ✔" if tags else f"{len(passed)}/{len(res.unblock_map)} ✔"
+
+
+def _hardcore_stress_one_sync(res: NodeCheckResult, timeout: float = 4.5) -> NodeCheckResult:
+    """
+    Execute hardcore multi-target unblock matrix + 5x HTTP stability burst + bandwidth speed + exit IP audit
+    against a single node via its ONE booted local HTTP proxy core.
+    """
+    res.http_ok = False
+    res.http_delay_ms = 9999.0
+    res.http_jitter_ms = 0.0
+    res.unblock_map = {}
+    res.multi_total = res.multi_ok = 0
+    res.bypass_verdict = ""
     proc, port, cfg_path = _run_temp_http_proxy(res.config)
     try:
         if not proc or not port:
             res.http_ok = False
             res.http_probe_msg = "No core"
-            res.grade = compute_node_grade(res)
+            res.update_grade()
             return res
 
+        res.core_used = "xray" if (find_xray_executable() and res.config.protocol in ("vless", "trojan")) else "sing-box"
         proxy_url = f"http://127.0.0.1:{port}"
         opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
         )
 
-        # 1. Multi-endpoint real HTTP/HTTPS concurrency burst (Cloudflare + Google gstatic + Google HTTPS)
-        endpoints = [
-            "http://cp.cloudflare.com/generate_204",
-            "http://www.gstatic.com/generate_204",
-            "https://www.google.com/generate_204",
-        ]
-        lat_samples: list[float] = []
+        # 1. Multi-target DPI Unblock Matrix (CF + YouTube + Discord + Telegram + GitHub)
 
-        def check_ep(ep: str) -> bool:
-            t0 = time.perf_counter()
+        def check_ep(pair: tuple[str, str]) -> tuple[str, bool]:
+            label, ep = pair
             try:
-                with opener.open(ep, timeout=timeout) as r:
-                    if 200 <= r.status < 400:
-                        lat_samples.append((time.perf_counter() - t0) * 1000.0)
-                        return True
+                status = _tunnel_status(port, ep, timeout)
+                return label, status == 204 if ep.endswith("/generate_204") else 200 <= status < 300
             except Exception:
-                pass
-            return False
+                return label, False
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ep_pool:
-            outcomes = list(ep_pool.map(check_ep, endpoints))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(UNBLOCK_TARGETS)) as ep_pool:
+            res.unblock_map = dict(ep_pool.map(check_ep, UNBLOCK_TARGETS))
+        res.multi_total = len(UNBLOCK_TARGETS)
+        res.multi_ok = sum(res.unblock_map.values())
 
-        res.multi_total = len(endpoints)
-        res.multi_ok = sum(1 for ok in outcomes if ok)
-
-        if res.multi_ok > 0:
-            res.http_ok = True
-            res.http_delay_ms = round(sum(lat_samples) / len(lat_samples), 1)
-            res.http_probe_msg = f"{res.multi_ok}/{res.multi_total} ({res.http_delay_ms:.0f}ms)"
-        else:
+        # Service pages alone cannot verify a tunnel. Require an authenticated 204.
+        burst_url = next((url for label, url in UNBLOCK_TARGETS
+                          if url.endswith("/generate_204") and res.unblock_map.get(label)), None)
+        if not burst_url:
             res.http_ok = False
             res.http_delay_ms = 9999.0
-            res.http_probe_msg = "Stress Drop 0/3"
-            res.grade = compute_node_grade(res)
+            res.http_loss_pct = 100.0
+            res.http_probe_msg = "No HTTPS 204"
+            res.update_grade()
             return res
 
-        # 2. Bandwidth speedtest using already-booted proxy instance
-        byte_limit = 524288
-        for sp_url in (
-            f"https://speed.cloudflare.com/__down?bytes={byte_limit}",
-            f"http://speed.cloudflare.com/__down?bytes={byte_limit}",
-            "http://proof.ovh.net/files/1Mb.dat",
-        ):
+        # 2. Rapid 4-shot HTTP 204 stability burst on warm tunnel (measures packet/request loss & loaded jitter)
+        burst_lats: list[float] = []
+        burst_shots = 4
+        burst_deadline = time.perf_counter() + 6.5
+        for _ in range(burst_shots):
+            if time.perf_counter() >= burst_deadline:
+                break
+            t0 = time.perf_counter()
             try:
-                t0 = time.perf_counter()
-                total_b = 0
-                with opener.open(sp_url, timeout=6.0) as resp:
-                    while True:
-                        chunk = resp.read(32768)
-                        if not chunk:
-                            break
-                        total_b += len(chunk)
-                        if total_b >= byte_limit or time.perf_counter() - t0 > 6.0:
-                            break
-                dt = max(0.01, time.perf_counter() - t0)
-                if total_b > 0:
-                    res.speed_mbps = round((total_b * 8.0) / (dt * 1_000_000.0), 2)
-                    break
+                if _tunnel_status(port, burst_url, min(2.5, timeout)) == 204:
+                    burst_lats.append((time.perf_counter() - t0) * 1000.0)
             except Exception:
-                continue
+                pass
+        burst_ok = len(burst_lats)
+        res.http_loss_pct = round(100.0 * (burst_shots - burst_ok) / (burst_shots + 1), 1)
+        if not burst_ok:
+            res.http_ok = False
+            res.http_delay_ms = 9999.0
+            res.http_probe_msg = "HTTPS 204 retry failed"
+            res.update_grade()
+            return res
+        res.http_ok = True
+        res.http_probe_msg = f"HTTPS 204 ({1 + burst_ok}/{1 + burst_shots})"
+        if len(burst_lats) > 1:
+            res.http_jitter_ms = round(max(burst_lats) - min(burst_lats), 1)
+            res.http_delay_ms = round(sum(burst_lats) / len(burst_lats), 1)
+        elif burst_lats:
+            res.http_delay_ms = round(burst_lats[0], 1)
 
-        # 3. Exit IP, ISP, and RKP WL-ASN lookup using the same active tunnel
-        try:
-            with opener.open("http://ip-api.com/json/?fields=status,query,countryCode,isp,as", timeout=3.5) as r:
-                d = json.loads(r.read().decode("utf-8", errors="ignore"))
-                if d.get("status") == "success":
-                    cc = (d.get("countryCode") or "").lower()
-                    res.exit_ip = str(d.get("query", ""))
-                    res.exit_country = f"{_code_to_flag(cc)} {COUNTRY_RU_NAMES.get(cc, cc.upper())}"
-                    if not res.isp:
-                        res.isp = str(d.get("isp", ""))
-                    if not res.asn:
-                        res.asn = str(d.get("as", ""))
-                    wl_hit, _ = is_whitelist_asn(res.asn or res.isp)
-                    res.wl_asn = res.wl_asn or wl_hit
-        except Exception:
-            pass
+        # 3. Bandwidth speedtest using already-booted proxy instance
+        sp_ok, mbps, _, _, _ = _measure_throughput_via_opener(opener, byte_limit=1048576, timeout=4.5)
+        if sp_ok:
+            res.speed_mbps = mbps
 
-        res.grade = compute_node_grade(res)
+        # 4. Exit IP, ISP, and RKP WL-ASN lookup using multi-provider fallback
+        ip_ok, exit_ip, exit_c, exit_isp, exit_as = _lookup_exit_ip_via_opener(opener, timeout=3.2)
+        if ip_ok:
+            res.exit_ip = exit_ip
+            res.exit_country = exit_c
+            if exit_isp:
+                res.isp = exit_isp
+            if exit_as:
+                res.asn = exit_as
+            wl_hit, _ = is_whitelist_asn(exit_as or exit_isp)
+            res.wl_asn = res.wl_asn or wl_hit
+
+        res.bypass_verdict = format_unblock_summary(res)
+        res.update_grade()
         return res
     finally:
         if proc is not None:
@@ -2158,6 +2443,7 @@ async def run_hardcore_stress_batch(
             not r.alive,
             not r.http_ok,
             -r.multi_ok,
+            r.http_loss_pct,
             -r.speed_mbps,
             r.http_delay_ms if r.http_ok else 9999.0,
             r.latency_ms,

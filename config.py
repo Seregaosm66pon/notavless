@@ -18,10 +18,6 @@ if load_dotenv:
     load_dotenv()
     load_dotenv(REPO_ROOT / ".env")
 
-# Telegram Bot Token & Channel for auto updates
-DEFAULT_BOT_TOKEN = "8740400260:AAGeOM6eO27VfziUjmYGYeXgCVmQAF6eN-Y"
-
-
 def _get_str(key: str, default: str = "") -> str:
     val = os.getenv(key)
     if val is None:
@@ -66,7 +62,7 @@ def _get_bool(key: str, default: bool = True) -> bool:
     return val in ("true", "1", "yes")
 
 
-TG_BOT_TOKEN = _get_str("TG_BOT_TOKEN", DEFAULT_BOT_TOKEN)
+TG_BOT_TOKEN = _get_str("TG_BOT_TOKEN")
 TG_NOTIFY_TOKEN = _get_str("TG_NOTIFY_TOKEN", TG_BOT_TOKEN)
 TG_NOTIFY_CHANNEL = _get_str("TG_NOTIFY_CHANNEL", "@notavless")
 TG_PROXY_URL = _get_str("TG_PROXY_URL", "")

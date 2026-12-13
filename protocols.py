@@ -75,6 +75,7 @@ class ParsedConfig:
     obfs: str = ""
     obfs_password: str = ""
     header_type: str = ""
+    spider_x: str = ""
 
 
 # Backward compatibility alias
@@ -129,6 +130,28 @@ def _has_rejected_suffix(value: str) -> bool:
     return bool(lower) and (
         lower in _REJECTED_EXACT_HOSTS or any(lower.endswith(sfx) for sfx in _REJECTED_HOST_SUFFIXES)
     )
+
+
+def _is_invalid_sni(value: str) -> bool:
+    if not value:
+        return False
+    val = unquote(value).strip()
+    if not val:
+        return False
+    if len(val) > 253 or not val.isascii():
+        return True
+    if any(ch in val for ch in ("://", "/", "\\", " ", "\t", "\r", "\n", ",", ";", "?", "&", "#", "=", ":")):
+        return True
+    if _has_rejected_suffix(val):
+        return True
+    lower = val.lower()
+    if lower.startswith(".") or lower.endswith(".") or ".." in lower:
+        return True
+    try:
+        ip_obj = ipaddress.ip_address(lower)
+        return any(ip_obj in net for net in _BOGON_NETWORKS)
+    except ValueError:
+        return "." not in lower
 
 
 def _resolve_sni(host: str, host_header: str, sni: str) -> str:
@@ -271,9 +294,11 @@ def parse_vless_url(raw_url: str, added_by: str = "") -> ParsedConfig | None:
         network_type = _first_value(params, "type").lower()
         if network_type not in _VALID_NETWORK_TYPES:
             return None
-        sni = _resolve_sni(host, _first_value(params, "host"), _first_value(params, "sni"))
-        host_header = _first_value(params, "host")
-        if _has_rejected_suffix(sni) or _has_rejected_suffix(host_header):
+        host_header = unquote(_first_value(params, "host")).strip()
+        if host_header.endswith(".") and not host_header.startswith("/"):
+            host_header = host_header.rstrip(".")
+        sni = _resolve_sni(host, host_header, _first_value(params, "sni"))
+        if _is_invalid_sni(sni) or _has_rejected_suffix(host_header):
             return None
 
         service_name = unquote(_first_value(params, "serviceName") or _first_value(params, "servicename"))
@@ -305,6 +330,7 @@ def parse_vless_url(raw_url: str, added_by: str = "") -> ParsedConfig | None:
             allow_insecure=_is_truthy_param(params, "allowInsecure", "insecure"),
             pin_sha256=_first_value(params, "pcs") or _first_value(params, "pinSHA256"),
             header_type=_first_value(params, "headerType"),
+            spider_x=unquote(_first_value(params, "spx")),
         )
     except (ValueError, TypeError):
         return None
@@ -334,9 +360,11 @@ def parse_trojan_url(raw_url: str, added_by: str = "") -> ParsedConfig | None:
         network_type = (_first_value(params, "type") or "tcp").lower()
         if network_type not in _VALID_NETWORK_TYPES:
             return None
-        host_header = _first_value(params, "host")
+        host_header = unquote(_first_value(params, "host")).strip()
+        if host_header.endswith(".") and not host_header.startswith("/"):
+            host_header = host_header.rstrip(".")
         sni = _resolve_sni(host, host_header, _first_value(params, "sni"))
-        if _has_rejected_suffix(sni) or _has_rejected_suffix(host_header):
+        if _is_invalid_sni(sni) or _has_rejected_suffix(host_header):
             return None
 
         service_name = unquote(_first_value(params, "serviceName") or _first_value(params, "servicename"))
@@ -394,7 +422,7 @@ def parse_hysteria2_url(raw_url: str, added_by: str = "") -> ParsedConfig | None
 
         params = parse_qs(parsed.query, keep_blank_values=True)
         sni = _resolve_sni(host, "", _first_value(params, "sni"))
-        if _has_rejected_suffix(sni):
+        if _is_invalid_sni(sni):
             return None
         alpn = _first_value(params, "alpn")
 

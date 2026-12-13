@@ -136,6 +136,10 @@ celerybeat.pid
 
 # Environments
 .env
+.env.*
+!.env.example
+PROJECT_HISTORY.md
+sources.private.txt
 .envrc
 .venv
 env/
@@ -215,6 +219,9 @@ temp/
 daemon.pid
 daemon_status.json
 audit_report.json
+audit_report.html
+node_config.json
+decrypted_sub.txt
 local_fastest.txt
 local_fastest_base64.txt
 .geoip_cache.json

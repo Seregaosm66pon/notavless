@@ -63,8 +63,8 @@ jobs:
 
       - name: Fetch, validate and update subscriptions
         env:
-          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN || '8740400260:AAGeOM6eO27VfziUjmYGYeXgCVmQAF6eN-Y' }}
-          TG_NOTIFY_TOKEN: ${{ secrets.TG_NOTIFY_TOKEN || '8740400260:AAGeOM6eO27VfziUjmYGYeXgCVmQAF6eN-Y' }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_NOTIFY_TOKEN: ${{ secrets.TG_NOTIFY_TOKEN }}
           TG_NOTIFY_CHANNEL: ${{ secrets.TG_NOTIFY_CHANNEL || '@notavless' }}
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
