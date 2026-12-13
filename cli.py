@@ -28,7 +28,7 @@ from config import (
     VPN_SUBSCRIPTION_OUTPUT_WIFI,
 )
 from contributors import (
-    contains_source_credentials,
+    contains_bot_token,
     get_contributor_stats,
     get_custom_nodes,
     load_contributions,
@@ -167,8 +167,8 @@ def cmd_add(args: argparse.Namespace) -> None:
 
     lower = target.lower()
     if lower.startswith("http://") or lower.startswith("https://"):
-        if contains_source_credentials(target):
-            print("[-] В ссылке возможен ключ доступа. Она не добавлена в публичный список.")
+        if contains_bot_token(target):
+            print("[-] В ссылке обнаружен токен Telegram-бота. Она не добавлена в публичный список.")
             return
         sources_path = Path(SOURCES_FILE)
         current_lines = sources_path.read_text(encoding="utf-8").splitlines() if sources_path.exists() else []

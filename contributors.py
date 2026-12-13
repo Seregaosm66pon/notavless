@@ -21,20 +21,9 @@ logger = logging.getLogger(__name__)
 ADDED_BY_RE = re.compile(r"#\s*(?:added_by|by|author)?\s*:?\s*(@?[a-zA-Z0-9_\-]+)", re.IGNORECASE)
 
 
-def contains_source_credentials(url: str) -> bool:
-    """Keep obvious access credentials out of the public source registry."""
-    decoded = unquote(unquote(url))
-    if re.search(
-        r"https?://[^/\s]+@|[?&](?:access[_-]?(?:token|key)|token|key|api[_-]?key|"
-        r"auth|password|signature|secret|uuid|payload|hash|login)=[^&#\s]+|"
-        r"AIza[\w-]{35}|\d{7,13}:[\w-]{30,}",
-        decoded, re.IGNORECASE,
-    ):
-        return True
-    # Public repository paths often contain directories named "sub".
-    if re.match(r"https?://(?:raw\.githubusercontent\.com|github\.com)/", decoded, re.I):
-        return False
-    return bool(re.search(r"/(?:sub|subscribe|subscription|link|s)/[a-z0-9_-]{10,}", decoded, re.I))
+def contains_bot_token(url: str) -> bool:
+    """Reject Telegram bot tokens without dropping ordinary subscription URLs."""
+    return bool(re.search(r"\d{7,13}:[\w-]{30,}", unquote(unquote(url))))
 
 
 def get_default_contributions() -> dict[str, Any]:
@@ -185,7 +174,7 @@ def read_sources_with_contributors(file_path: Path) -> list[tuple[str, str]]:
                 added_by = _normalize_username(match.group(1))
             cleaned = url_part
 
-        if not cleaned or contains_source_credentials(cleaned):
+        if not cleaned or contains_bot_token(cleaned):
             continue
 
         results.append((cleaned, added_by))

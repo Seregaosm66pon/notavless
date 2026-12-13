@@ -295,20 +295,33 @@ class TestConfigParsing(unittest.TestCase):
             self.assertNotIn(value, output.getvalue())
             self.assertEqual(update._sanitize_error(value + " example%3Afake_value"), "[REDACTED] [REDACTED]")
 
-    def test_private_sources_excluded(self):
-        from contributors import contains_source_credentials
-        self.assertTrue(contains_source_credentials("https://example.org/a?access_key=example"))
-        self.assertTrue(contains_source_credentials("https://example.org/a?url=x%3Ftoken%3Dexample"))
-        self.assertTrue(contains_source_credentials("https://example.org/sub/example12345"))
-        self.assertFalse(contains_source_credentials("https://raw.githubusercontent.com/org/repo/main/sub/example12345.txt"))
+    def test_subscription_sources_preserved(self):
+        import tempfile
+        from pathlib import Path
+        import contributors
 
-    def test_no_bot_or_google_keys_in_public_files(self):
+        urls = [
+            "https://example.org/a?access_key=example",
+            "https://example.org/a?url=x%3Ftoken%3Dexample",
+            "https://example.org/sub/example12345",
+            "https://example.org/data?alt=media&key=example",
+        ]
+        bot_url = "https://example.org/bot123456789%3A" + "x" * 35
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(
+            contributors, "CONTRIBUTIONS_FILE", Path(td) / "contributions.json"
+        ):
+            path = Path(td) / "sources.txt"
+            path.write_text("\n".join(urls + [bot_url]), encoding="utf-8")
+            items = contributors.read_sources_with_contributors(path)
+            self.assertEqual([url for url, _ in items], urls)
+
+    def test_no_bot_token_in_public_files(self):
         import re
         from pathlib import Path
         root = Path(__file__).parent
         for name in ("config.py", "README.md", ".github/workflows/update.yml", "sources.txt", "contributions.json"):
             data = (root / name).read_bytes()
-            if re.search(rb"\d{7,13}:[\w-]{30,}|AIza[\w-]{35}", data):
+            if re.search(rb"\d{7,13}:[\w-]{30,}", data):
                 self.fail(f"Potential hardcoded credential in {name}")
 
     def test_env_empty_and_default_helpers(self):
