@@ -4,10 +4,6 @@
 #announce: Nota Vless - тело в дело!
 #subscription-userinfo: upload=0; download=0; total=0; expire=0
 
-#generated-at: 2026-12-14 01:29:15
-trojan://PZ21Lf0lOv43ISp3wWtpOg@90.98.22.143:443?mode=auto&pcs=cd6e838b9bfe31cab8b3d5c858b0d6223fe84ece236c1fdb281be93c302e1e6e&path=/&security=tls&insecure=0&host=109hzdgypyx2.global.ssl.fastly.net&type=xhttp&allowInsecure=0&sni=office.net#%5B%D0%A1%D1%82%D0%B0%D0%BD%D0%B4%D0%B0%D1%80%D1%82%5D%20%D0%A1%D0%A8%D0%90%20%231%20NOTAVLESS
-trojan://PZ21Lf0lOv43ISp3wWtpOg@90.98.22.163:443?mode=auto&pcs=cd6e838b9bfe31cab8b3d5c858b0d6223fe84ece236c1fdb281be93c302e1e6e&path=/&security=tls&insecure=0&host=mi4utu834wxu.global.ssl.fastly.net&fp=chrome&type=xhttp&allowInsecure=0&sni=office.net#%5B%D0%91%D0%B0%D0%B7%D0%BE%D0%B2%D1%8B%D0%B9%5D%20%D0%A1%D0%A8%D0%90%20%232%20NOTAVLESS
-trojan://UX82473651@liked-doe.otter826.click:443?mux=1&allowInsecure=1&sni=liked-doe.otter826.click#%5B%D0%91%D0%B0%D0%B7%D0%BE%D0%B2%D1%8B%D0%B9%5D%20%D0%90%D0%B2%D1%81%D1%82%D1%80%D0%B0%D0%BB%D0%B8%D1%8F%20%231%20NOTAVLESS
-trojan://UX82473651@45.135.228.80:443?sni=faithful-lemming.otter826.click#%5B%D0%91%D0%B0%D0%B7%D0%BE%D0%B2%D1%8B%D0%B9%5D%20%D0%A1%D0%B8%D0%BD%D0%B3%D0%B0%D0%BF%D1%83%D1%80%20%231%20NOTAVLESS
+#generated-at: 2026-12-14 16:35:41
 trojan://UX82473651@185.14.47.138:443/?type=tcp&security=tls&sni=peaceful-lamprey.otter826.click&allowInsecure=1#%5B%D0%91%D0%B0%D0%B7%D0%BE%D0%B2%D1%8B%D0%B9%5D%20%D0%93%D0%BE%D0%BD%D0%BA%D0%BE%D0%BD%D0%B3%20%231%20NOTAVLESS
-trojan://ca71cf46-cebd-42f1-8c1f-42f60dac6246@sclass-c2.catcat321.com:20003?security=tls&insecure=0&headerType=none&type=tcp&allowInsecure=0&sni=hk.catxstar.com#%5B%D0%91%D0%B0%D0%B7%D0%BE%D0%B2%D1%8B%D0%B9%5D%20%D0%93%D0%BE%D0%BD%D0%BA%D0%BE%D0%BD%D0%B3%20%232%20NOTAVLESS
+trojan://ca71cf46-cebd-42f1-8c1f-42f60dac6246@sclass-c2.catcat321.com:20003?sni=hk.catxstar.com&type=tcp&fp=chrome#%5B%D0%91%D0%B0%D0%B7%D0%BE%D0%B2%D1%8B%D0%B9%5D%20%D0%93%D0%B5%D1%80%D0%BC%D0%B0%D0%BD%D0%B8%D1%8F%20%231%20NOTAVLESS
