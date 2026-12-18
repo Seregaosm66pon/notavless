@@ -4,5 +4,4 @@
 #announce: Nota Vless - тело в дело!
 #subscription-userinfo: upload=0; download=0; total=0; expire=0
 
-#generated-at: 2026-12-18 07:30:38
-hysteria2://145d697e-d4ae-4ffa-a0dc-699361ad9b7f@189.74.114.179:54183?sni=volgawavegrid.top#%5B%D0%91%D0%B0%D0%B7%D0%BE%D0%B2%D1%8B%D0%B9%5D%20%D0%91%D0%BE%D0%BB%D0%B3%D0%B0%D1%80%D0%B8%D1%8F%20%231%20NOTAVLESS
+#generated-at: 2026-12-18 14:31:40
