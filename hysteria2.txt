@@ -4,4 +4,8 @@
 #announce: Nota Vless - тело в дело!
 #subscription-userinfo: upload=0; download=0; total=0; expire=0
 
-#generated-at: 2026-12-30 02:24:23
+#generated-at: 2026-12-30 18:52:06
+hysteria2://b652305a-0c63-4527-8cb3-0ea582076124@23.82.99.162:2443?insecure=1&sni=dal3.freeguard.org#%5B%D0%91%D1%8B%D1%81%D1%82%D1%80%D1%8B%D0%B9%5D%20%D0%A1%D0%A8%D0%90%20%231%20NOTAVLESS
+hysteria2://b652305a-0c63-4527-8cb3-0ea582076124@209.50.228.248:2443?sni=ma2.freeguard.org#%5B%D0%A1%D1%82%D0%B0%D0%BD%D0%B4%D0%B0%D1%80%D1%82%5D%20%D0%A1%D0%A8%D0%90%20%232%20NOTAVLESS
+hy2://fuONZkOyTqFgecj0pfrlpP12@130.78.30.86:8445?sni=app.cdninkerov.ru#%5B%D0%91%D0%B0%D0%B7%D0%BE%D0%B2%D1%8B%D0%B9%5D%20%D0%9D%D0%B8%D0%B4%D0%B5%D1%80%D0%BB%D0%B0%D0%BD%D0%B4%D1%8B%20%231%20NOTAVLESS
+hysteria2://b652305a-0c63-4527-8cb3-0ea582076124@103.97.91.17:2443?sni=la.freeguard.org#%5B%D0%91%D0%B0%D0%B7%D0%BE%D0%B2%D1%8B%D0%B9%5D%20NG%20%231%20NOTAVLESS
