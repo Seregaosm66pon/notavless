@@ -4,13 +4,7 @@
 #announce: Nota Vless - тело в дело!
 #subscription-userinfo: upload=0; download=0; total=0; expire=0
 
-#generated-at: 2027-01-02 10:59:43
-hysteria2://a2313fba-74a6-11ed-a8bf-f23c91cfbbc9@7fd7c72c-tlsio0-trg4wh-z65w.hk3.hyhuawei.com:443?sni=7fd7c72c-tlsio0-trg4wh-z65w.hk3.hyhuawei.com&security=tls#%5B%D0%91%D0%B0%D0%B7%D0%BE%D0%B2%D1%8B%D0%B9%5D%20%D0%93%D0%BE%D0%BD%D0%BA%D0%BE%D0%BD%D0%B3%20%231%20NOTAVLESS
-hysteria2://3fed19ea-1671-11f0-bd2e-f23c9164ca5d@a63e96ac-tlsio0-twj07b-fm2v.hk3.hyhuawei.com:443?sni=a63e96ac-tlsio0-twj07b-fm2v.hk3.hyhuawei.com&security=tls#%5B%D0%91%D0%B0%D0%B7%D0%BE%D0%B2%D1%8B%D0%B9%5D%20%D0%93%D0%BE%D0%BD%D0%BA%D0%BE%D0%BD%D0%B3%20%232%20NOTAVLESS
-hysteria2://5c02ab88-7b9c-11ea-8fc9-f23c913c8d2b@007618a8-tmm5c0-tvvhcz-tl32.hk3.hyhuawei.com:443?sni=007618a8-tmm5c0-tvvhcz-tl32.hk3.hyhuawei.com&security=tls#%5B%D0%91%D0%B0%D0%B7%D0%BE%D0%B2%D1%8B%D0%B9%5D%20%D0%93%D0%BE%D0%BD%D0%BA%D0%BE%D0%BD%D0%B3%20%233%20NOTAVLESS
-hysteria2://6ddb6a68-d5f5-ca30-3943-cf0c9876d50c@bff4b219-tmkao0-tnnrly-g43g.hk3.hyhuawei.com:443?sni=bff4b219-tmkao0-tnnrly-g43g.hk3.hyhuawei.com#%5B%D0%91%D0%B0%D0%B7%D0%BE%D0%B2%D1%8B%D0%B9%5D%20%D0%93%D0%BE%D0%BD%D0%BA%D0%BE%D0%BD%D0%B3%20%234%20NOTAVLESS
-hysteria2://af7ddbb2-3567-11ec-bd7c-f23c913c8d2b@da756a00-tlsio0-u1q5od-t6fv.hk3.hyhuawei.com:443?sni=da756a00-tlsio0-u1q5od-t6fv.hk3.hyhuawei.com&security=tls#%5B%D0%91%D0%B0%D0%B7%D0%BE%D0%B2%D1%8B%D0%B9%5D%20%D0%93%D0%BE%D0%BD%D0%BA%D0%BE%D0%BD%D0%B3%20%235%20NOTAVLESS
-hysteria2://3be8cba8-b721-11ec-8b04-f23c91cfbbc9@9969bb96-tmm5c0-twuk0i-1hzyr.hk3.hyhuawei.com:443?sni=9969bb96-tmm5c0-twuk0i-1hzyr.hk3.hyhuawei.com#%5B%D0%91%D0%B0%D0%B7%D0%BE%D0%B2%D1%8B%D0%B9%5D%20%D0%93%D0%BE%D0%BD%D0%BA%D0%BE%D0%BD%D0%B3%20%236%20NOTAVLESS
-hysteria2://88f6e3c4-1d01-11ef-812c-f23c91cfbbc9@39c48c32-tlsio0-trdynx-1rk9y.hk3.hyhuawei.com:443?sni=39c48c32-tlsio0-trdynx-1rk9y.hk3.hyhuawei.com&security=tls#%5B%D0%91%D0%B0%D0%B7%D0%BE%D0%B2%D1%8B%D0%B9%5D%20%D0%93%D0%BE%D0%BD%D0%BA%D0%BE%D0%BD%D0%B3%20%237%20NOTAVLESS
-hysteria2://367e233c-2f54-11ee-9ae1-f23c9164ca5d@39c981a4-tmm5c0-u093mf-1mina.hk3.hyhuawei.com:443?sni=39c981a4-tmm5c0-u093mf-1mina.hk3.hyhuawei.com#%5B%D0%91%D0%B0%D0%B7%D0%BE%D0%B2%D1%8B%D0%B9%5D%20%D0%93%D0%BE%D0%BD%D0%BA%D0%BE%D0%BD%D0%B3%20%238%20NOTAVLESS
-hysteria2://Gp_3f5799b6cc30da706bc4d9e4@80.47.65.180:8444?sni=www.bing.com&insecure=1#%5B%D0%91%D0%B0%D0%B7%D0%BE%D0%B2%D1%8B%D0%B9%5D%20%D0%AF%D0%BF%D0%BE%D0%BD%D0%B8%D1%8F%20%231%20NOTAVLESS
+#generated-at: 2027-01-02 17:40:37
+hysteria2://vn6ur865fuguzrhm@156.231.116.252:10646?sni=156.231.116.252&obfs=salamander&obfs-password=bstvav34c52yyiry#%5B%D0%91%D0%B0%D0%B7%D0%BE%D0%B2%D1%8B%D0%B9%5D%20%D0%AF%D0%BF%D0%BE%D0%BD%D0%B8%D1%8F%20%231%20NOTAVLESS
+hysteria2://b652305a-0c63-4527-8cb3-0ea582076124@172.235.244.154:2443?sni=ja.freeguard.org#%5B%D0%91%D0%B0%D0%B7%D0%BE%D0%B2%D1%8B%D0%B9%5D%20%D0%98%D0%BD%D0%B4%D0%BE%D0%BD%D0%B5%D0%B7%D0%B8%D1%8F%20%231%20NOTAVLESS
+hysteria2://b652305a-0c63-4527-8cb3-0ea582076124@103.97.91.17:2443?sni=la.freeguard.org#%5B%D0%91%D0%B0%D0%B7%D0%BE%D0%B2%D1%8B%D0%B9%5D%20NG%20%231%20NOTAVLESS
